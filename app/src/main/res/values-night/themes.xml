@@ -1,0 +1,12 @@
+<resources>
+    <color name="bridge_primary">#BDCAFF</color>
+    <color name="bridge_on_primary">#172969</color>
+    <color name="bridge_banner">#243465</color>
+    <color name="bridge_on_banner">#E0E8FF</color>
+    <color name="bridge_surface">#12131C</color>
+    <color name="bridge_card">#1E202D</color>
+    <color name="bridge_on_surface">#E5E4F0</color>
+    <color name="bridge_muted">#C3C4D6</color>
+    <color name="bridge_outline">#45495D</color>
+    <bool name="bridge_light_bars">false</bool>
+</resources>

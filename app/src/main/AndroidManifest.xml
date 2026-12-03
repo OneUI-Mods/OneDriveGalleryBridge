@@ -1,0 +1,23 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <queries>
+        <package android:name="com.microsoft.skydrive" />
+        <package android:name="com.sec.android.gallery3d" />
+    </queries>
+    <application android:name=".BridgeApplication" android:label="@string/app_name" android:theme="@style/Theme.GalleryBridge"
+        android:allowBackup="false" android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@drawable/ic_album" android:usesCleartextTraffic="false">
+        <provider android:name=".CloudStreamProvider" android:authorities="dev.ryuya.galleryonedrive.stream"
+            android:exported="true" />
+        <provider android:name=".CloudCatalogProvider" android:authorities="dev.ryuya.galleryonedrive.catalog"
+            android:exported="true" />
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".BridgeSettingsActivity" android:exported="false" />
+    </application>
+</manifest>
