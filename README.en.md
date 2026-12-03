@@ -13,6 +13,10 @@ Requires Android 17 or later, Samsung Gallery, Vector with libxposed API 102, an
 3. [Register an application in Microsoft Entra](https://learn.microsoft.com/en-us/graph/auth-register-app-v2) that supports personal Microsoft accounts. Under **Authentication**, add `dev.ryuya.galleryonedrive://oauth2redirect` as a **Mobile and desktop applications** redirect URI. Add the Microsoft Graph delegated permission `Files.Read`.
 4. Enter the application (client) ID in Bridge's OneDrive settings, then sign in to your Microsoft account. A client secret is unnecessary.
 
+### Update from v0.3.0
+
+Install the new package, `net.ryuya_dev.galleryonedrive`, and enable it for Samsung Gallery in Vector. Reuse your existing Microsoft Entra application ID and redirect URI. Disable or uninstall the old app before signing in to avoid both apps handling the same callback.
+
 ## Albums and sync
 
 - Bridge looks in the OneDrive root and in `Pictures` for the `Galaxy Gallery` or `Samsung Gallery` folder. Its subfolders appear as albums.

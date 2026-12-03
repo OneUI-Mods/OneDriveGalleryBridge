@@ -13,6 +13,10 @@ Android 17 以上が必要です。Galaxy S26 Ultra の One UI 9 で動作を確
 3. [Microsoft Entra](https://learn.microsoft.com/en-us/graph/auth-register-app-v2) で個人用 Microsoft アカウントに対応するアプリを登録します。「認証」の「モバイルとデスクトップ アプリケーション」に `dev.ryuya.galleryonedrive://oauth2redirect` を追加し、Microsoft Graph の委任権限に `Files.Read` を追加します。
 4. Bridge の「OneDrive連携設定」にアプリケーション（クライアント）IDを入力し、Microsoft アカウントでサインインします。クライアントシークレットの作成は不要です。
 
+### v0.3.0 からの移行
+
+新しいパッケージ名は `net.ryuya_dev.galleryonedrive` です。新しいアプリをインストールし、Vector の対象を付け替えます。同じ Microsoft Entra アプリIDとリダイレクトURIを使えます。新しいアプリでサインインする前に、旧版を無効化またはアンインストールしてください。
+
 ## アルバムと同期
 
 - OneDrive の直下、または「画像」「Pictures」の下から、`Galaxy Gallery` または `Samsung Gallery` を探します。その中のフォルダをアルバムとして読み込みます。

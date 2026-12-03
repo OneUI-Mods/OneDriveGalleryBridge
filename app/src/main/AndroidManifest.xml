@@ -8,9 +8,9 @@
     <application android:name=".BridgeApplication" android:label="@string/app_name" android:theme="@style/Theme.GalleryBridge"
         android:allowBackup="false" android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@drawable/ic_album" android:usesCleartextTraffic="false">
-        <provider android:name=".CloudStreamProvider" android:authorities="dev.ryuya.galleryonedrive.stream"
+        <provider android:name=".CloudStreamProvider" android:authorities="net.ryuya_dev.galleryonedrive.stream"
             android:exported="true" />
-        <provider android:name=".CloudCatalogProvider" android:authorities="dev.ryuya.galleryonedrive.catalog"
+        <provider android:name=".CloudCatalogProvider" android:authorities="net.ryuya_dev.galleryonedrive.catalog"
             android:exported="true" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>

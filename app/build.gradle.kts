@@ -1,15 +1,15 @@
 plugins { id("com.android.application") version "9.5.1" }
 
 android {
-    namespace = "dev.ryuya.galleryonedrive"
+    namespace = "net.ryuya_dev.galleryonedrive"
     compileSdk { version = release(37) { minorApiLevel = 2 } }
     buildToolsVersion = "37.0.0"
     defaultConfig {
-        applicationId = "dev.ryuya.galleryonedrive"
+        applicationId = "net.ryuya_dev.galleryonedrive"
         minSdk = 37
         targetSdk = 37
-        versionCode = 26
-        versionName = "0.3.0"
+        versionCode = 27
+        versionName = "0.3.1"
         manifestPlaceholders["appAuthRedirectScheme"] = "dev.ryuya.galleryonedrive"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
