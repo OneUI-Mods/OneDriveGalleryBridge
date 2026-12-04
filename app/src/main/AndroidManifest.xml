@@ -19,5 +19,6 @@
             </intent-filter>
         </activity>
         <activity android:name=".BridgeSettingsActivity" android:exported="false" />
+        <activity android:name=".LicenseDocumentsActivity" android:exported="false" />
     </application>
 </manifest>
