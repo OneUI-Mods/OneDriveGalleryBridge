@@ -153,9 +153,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildScanCard(): View {
         val content = column().apply { setPadding(dp(20), dp(16), dp(20), dp(16)) }
-        content.addBlock(text(Material.style.TextAppearance_Material3_TitleMedium, R.string.bridge_sync_status)
+        content.addBlock(text(Material.style.TextAppearance_Material3_TitleMedium, R.string.bridge_sync_status).apply { isAccessibilityHeading = true }
             .apply { isAccessibilityHeading = true })
-        status = text(Material.style.TextAppearance_Material3_BodyMedium, R.string.stream_waiting, R.color.bridge_muted)
+        status = text(Material.style.TextAppearance_Material3_BodyMedium, R.string.stream_waiting, R.color.bridge_muted).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             .apply {
                 setLineSpacing(dp(2).toFloat(), 1f)
                 accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE

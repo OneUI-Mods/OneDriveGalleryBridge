@@ -55,7 +55,7 @@ internal class BridgeScreen(private val activity: AppCompatActivity, title: Int,
                 }
             }
         }
-        body.setPadding(0, activity.dp(8), 0, activity.dp(24))
+        body.setPadding(0, activity.dp(12), 0, activity.dp(32))
         root.addView(ScrollView(activity).apply {
             isFillViewport = true
             clipToPadding = false
