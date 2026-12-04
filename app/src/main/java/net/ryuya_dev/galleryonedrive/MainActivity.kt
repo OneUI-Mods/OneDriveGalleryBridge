@@ -78,6 +78,7 @@ class MainActivity : AppCompatActivity() {
         screen.body.addBlock(buildLibrary(), 16)
         scanCard = buildScanCard()
         screen.body.addBlock(scanCard, 16)
+        screen.body.addBlock(LicenseDocuments.button(this), 12)
         WorkManager.getInstance(this).apply {
             getWorkInfosForUniqueWorkLiveData(CloudCatalogWorker.NOW).observe(this@MainActivity) { infos ->
                 manualWork = infos.firstOrNull { !it.state.isFinished }?.state ?: infos.lastOrNull()?.state
