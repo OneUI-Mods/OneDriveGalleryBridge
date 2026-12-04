@@ -3,11 +3,11 @@
     <string name="bridge_back">Back</string>
     <string name="bridge_settings">OneDrive settings</string>
     <string name="bridge_library">OneDrive library</string>
-    <string name="bridge_intro">Browse cloud albums alongside your photos in Samsung Gallery.</string>
+    <string name="bridge_intro">View your OneDrive albums in Samsung Gallery.</string>
     <string name="bridge_connected">Connected</string>
     <string name="bridge_not_connected">Not connected</string>
     <string name="bridge_open_gallery">Open Gallery</string>
-    <string name="bridge_gallery_missing">Samsung Gallery is not available on this device.</string>
+    <string name="bridge_gallery_missing">Samsung Gallery couldn\'t be opened on this device.</string>
     <string name="bridge_albums">Albums</string>
     <string name="bridge_media">Photos and videos</string>
     <string name="bridge_no_count">—</string>
@@ -16,7 +16,7 @@
     <string name="bridge_sync_schedule">Automatic sync</string>
     <string name="bridge_sync_now">Sync now</string>
     <string name="bridge_scan_active">Reading your OneDrive library…</string>
-    <string name="bridge_scan_paused">Waiting to continue</string>
+    <string name="bridge_scan_paused">Paused before finishing</string>
     <string name="bridge_folder_counts">Folders %1$,d / %2$,d</string>
     <string name="bridge_item_counts">Items read %1$,d / %2$,d</string>
     <string name="bridge_scanned_media">Photos and videos found %1$,d</string>
@@ -69,7 +69,7 @@
     <string name="microsoft_client_id_error">Enter the client ID for this app registered in Microsoft Entra.</string>
     <string name="microsoft_login_failed">Microsoft sign-in failed. Check the app registration and try again.</string>
     <string name="microsoft_connected">Microsoft account connected</string>
-    <string name="microsoft_disconnected">Microsoft account disconnected</string>
+    <string name="microsoft_disconnected">Microsoft account not connected</string>
     <string name="sync_select_local">Choose a device album</string>
     <string name="sync_no_folder">No album selected</string>
     <string name="sync_remote_folder">OneDrive folder path</string>

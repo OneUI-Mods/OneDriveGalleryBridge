@@ -7,7 +7,7 @@
     <string name="bridge_connected">接続済み</string>
     <string name="bridge_not_connected">未接続</string>
     <string name="bridge_open_gallery">ギャラリーを開く</string>
-    <string name="bridge_gallery_missing">この端末でSamsungギャラリーを開けません。</string>
+    <string name="bridge_gallery_missing">この端末でSamsungギャラリーを開けませんでした。</string>
     <string name="bridge_albums">アルバム</string>
     <string name="bridge_media">写真・動画</string>
     <string name="bridge_no_count">—</string>
@@ -16,7 +16,7 @@
     <string name="bridge_sync_schedule">自動同期</string>
     <string name="bridge_sync_now">今すぐ同期</string>
     <string name="bridge_scan_active">OneDriveの一覧を読み込み中…</string>
-    <string name="bridge_scan_paused">読み込みの再開待ち</string>
+    <string name="bridge_scan_paused">読み込みを一時停止中</string>
     <string name="bridge_folder_counts">フォルダ %1$,d / %2$,d</string>
     <string name="bridge_item_counts">読み込んだ項目 %1$,d / %2$,d</string>
     <string name="bridge_scanned_media">見つかった写真・動画 %1$,d件</string>
@@ -68,7 +68,7 @@
     <string name="microsoft_client_id_error">Microsoft Entraでこのアプリを登録したときのクライアントIDを入力してください。</string>
     <string name="microsoft_login_failed">Microsoftにサインインできませんでした。アプリ登録の設定を確認して再試行してください。</string>
     <string name="microsoft_connected">Microsoftアカウント連携済み</string>
-    <string name="microsoft_disconnected">Microsoftアカウント未連携</string>
+    <string name="microsoft_disconnected">Microsoftアカウント未接続</string>
     <string name="sync_select_local">端末のアルバムを選ぶ</string>
     <string name="sync_no_folder">アルバム未選択</string>
     <string name="sync_remote_folder">OneDriveフォルダのパス</string>

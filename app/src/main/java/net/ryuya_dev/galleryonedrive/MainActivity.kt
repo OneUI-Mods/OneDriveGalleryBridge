@@ -94,47 +94,52 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildHero(): View {
-        val hero = column().apply { setPadding(dp(20), dp(20), dp(20), dp(16)) }
+        val hero = column().apply { setPadding(dp(20), dp(20), dp(20), dp(20)) }
         val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val emblem = icon(R.drawable.bridge_cloud_gallery, R.color.bridge_on_banner).apply {
-            background = pill(R.color.bridge_surface, 18)
-            imageTintList = android.content.res.ColorStateList.valueOf(getColor(R.color.bridge_primary))
-            setPadding(dp(11), dp(11), dp(11), dp(11))
+        val emblem = icon(R.drawable.bridge_cloud_gallery).apply {
+            background = pill(R.color.bridge_surface, 16)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
         }
-        top.addView(emblem, dp(52), dp(52))
-        connectivityLabel = text(Material.style.TextAppearance_Material3_LabelMedium,
-            R.string.bridge_not_connected, R.color.bridge_on_banner).apply {
+        top.addView(emblem, dp(48), dp(48))
+        top.addView(android.widget.Space(this), LinearLayout.LayoutParams(0, 0, 1f))
+        connectivityLabel = text(Material.style.TextAppearance_Material3_LabelLarge,
+            R.string.bridge_not_connected, R.color.bridge_on_surface).apply {
             maxLines = 2
-            gravity = Gravity.END
-            setPadding(dp(12), 0, 0, 0)
+            gravity = Gravity.CENTER
+            minHeight = dp(32)
+            background = pill(R.color.bridge_surface, 16)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        top.addView(connectivityLabel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        top.addView(connectivityLabel, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            marginStart = dp(12)
+        })
         hero.addBlock(top)
-        hero.addBlock(text(Material.style.TextAppearance_Material3_HeadlineMedium,
-            R.string.bridge_library, R.color.bridge_on_banner), 14)
+        hero.addBlock(text(Material.style.TextAppearance_Material3_HeadlineSmall,
+            R.string.bridge_library, R.color.bridge_on_banner).apply { isAccessibilityHeading = true }, 16)
         hero.addBlock(text(Material.style.TextAppearance_Material3_BodyMedium,
-            R.string.bridge_intro, R.color.bridge_on_banner), 4)
+            R.string.bridge_intro, R.color.bridge_on_banner), 6)
         connect = button(R.string.microsoft_sign_in) { signIn() }
-        hero.addBlock(connect, 16)
+        hero.addBlock(connect, 20)
         gallery = button(R.string.bridge_open_gallery, R.drawable.bridge_arrow_open) {
             val intent = packageManager.getLaunchIntentForPackage(GALLERY_PACKAGE)
                 ?: Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(GALLERY_PACKAGE)
             runCatching { startActivity(intent) }.onFailure { showState(getString(R.string.bridge_gallery_missing)) }
         }
-        hero.addBlock(gallery, 16)
-        return card(hero, R.color.bridge_banner, 30)
+        hero.addBlock(gallery, 20)
+        return card(hero, R.color.bridge_banner, 28)
     }
 
     private fun buildLibrary(): View {
         val largeFont = resources.configuration.fontScale >= 1.35f
         val row = LinearLayout(this).apply { orientation = if (largeFont) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL }
         fun metric(label: Int, drawable: Int, second: Boolean): TextView {
-            val column = column().apply { setPadding(dp(17), dp(15), dp(17), dp(16)) }
-            column.addView(icon(drawable), dp(22), dp(22))
-            val number = text(Material.style.TextAppearance_Material3_HeadlineMedium, R.string.bridge_no_count)
-            column.addBlock(number, 6)
-            column.addBlock(text(Material.style.TextAppearance_Material3_LabelLarge, label, R.color.bridge_muted), 2)
-            val tile = card(column, radius = 24)
+            val column = column().apply { setPadding(dp(16), dp(16), dp(16), dp(16)) }
+            column.addView(icon(drawable), dp(24), dp(24))
+            val number = text(Material.style.TextAppearance_Material3_HeadlineSmall, R.string.bridge_no_count)
+            column.addBlock(number, 8)
+            column.addBlock(text(Material.style.TextAppearance_Material3_BodyMedium, label, R.color.bridge_muted), 2)
+            val tile = card(column, radius = 20)
             if (largeFont) row.addBlock(tile, if (second) 10 else 0)
             else row.addView(tile, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply {
                 if (second) marginStart = dp(10)
@@ -147,22 +152,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildScanCard(): View {
-        val content = column().apply { setPadding(dp(20), dp(16), dp(20), dp(14)) }
-        content.addBlock(text(Material.style.TextAppearance_Material3_TitleMedium, R.string.bridge_sync_status))
+        val content = column().apply { setPadding(dp(20), dp(16), dp(20), dp(16)) }
+        content.addBlock(text(Material.style.TextAppearance_Material3_TitleMedium, R.string.bridge_sync_status)
+            .apply { isAccessibilityHeading = true })
         status = text(Material.style.TextAppearance_Material3_BodyMedium, R.string.stream_waiting, R.color.bridge_muted)
-        content.addBlock(status, 6)
+            .apply {
+                setLineSpacing(dp(2).toFloat(), 1f)
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }
+        content.addBlock(status, 8)
         progress = LinearProgressIndicator(this).apply {
             isIndeterminate = true
-            trackThickness = dp(5)
-            trackCornerRadius = dp(3)
+            trackThickness = dp(4)
+            trackCornerRadius = dp(2)
             visibility = View.GONE
         }
         content.addBlock(progress, 12)
         refresh = button(R.string.bridge_sync_now, R.drawable.bridge_refresh, Material.attr.materialButtonOutlinedStyle) {
             CloudCatalogWorker.start(this, refreshNow = true)
         }
-        content.addBlock(refresh, 12)
-        return card(content)
+        content.addBlock(refresh, 16)
+        return card(content, radius = 20)
     }
 
     private fun signIn() {
