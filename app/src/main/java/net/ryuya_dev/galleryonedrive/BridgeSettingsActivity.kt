@@ -89,6 +89,11 @@ class BridgeSettingsActivity : AppCompatActivity() {
                     Formatter.formatFileSize(this@BridgeSettingsActivity, quota.total))
                 MaterialAlertDialogBuilder(this@BridgeSettingsActivity)
                     .setTitle(R.string.bridge_storage).setMessage(message).setPositiveButton(android.R.string.ok, null).show()
+                    .findViewById<android.widget.TextView>(android.R.id.message)
+                    ?.apply {
+                        setLineSpacing(4 * resources.displayMetrics.density, 1f)
+                        setTextIsSelectable(true)
+                    }
             }
         }.apply { isEnabled = connected }, 2)
         body.addBlock(card(scopeCard), 16)
