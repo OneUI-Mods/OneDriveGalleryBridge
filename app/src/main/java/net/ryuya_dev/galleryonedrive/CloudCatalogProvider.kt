@@ -14,8 +14,24 @@ class CloudCatalogProvider : ContentProvider() {
     override fun onCreate() = true
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
-        if (method != OPEN_SETTINGS) return super.call(method, arg, extras)
         val app = requireNotNull(context)
+        if (method == DexFeatureCache.METHOD_READ || method == DexFeatureCache.METHOD_WRITE) {
+            requireGalleryCaller(app)
+            val cacheKey = extras?.getString(DexFeatureCache.KEY_CACHE_KEY)?.takeIf { it.isNotEmpty() }
+                ?: return Bundle.EMPTY
+            return when (method) {
+                DexFeatureCache.METHOD_READ -> DexFeatureCache.readFromStore(app, cacheKey)
+                DexFeatureCache.METHOD_WRITE -> {
+                    val state = extras.getString(DexFeatureCache.KEY_STATE) ?: return Bundle.EMPTY
+                    val keys = extras.getStringArrayList(DexFeatureCache.KEY_KEYS).orEmpty()
+                    val values = extras.getStringArrayList(DexFeatureCache.KEY_VALUES).orEmpty()
+                    DexFeatureCache.writeToStore(app, cacheKey, state, keys, values)
+                    Bundle.EMPTY
+                }
+                else -> Bundle.EMPTY
+            }
+        }
+        if (method != OPEN_SETTINGS) return super.call(method, arg, extras)
         requireGalleryCaller(app)
         val target = Intent(app, BridgeSettingsActivity::class.java)
         val ticket = PendingIntent.getActivity(app, 0, target, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)

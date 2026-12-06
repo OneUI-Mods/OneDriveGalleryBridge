@@ -10,3 +10,5 @@
 -dontwarn io.github.libxposed.**
 -keep class net.openid.appauth.** { *; }
 -dontwarn net.openid.appauth.**
+-keep class org.luckypray.dexkit.** { *; }
+-dontwarn org.luckypray.dexkit.**

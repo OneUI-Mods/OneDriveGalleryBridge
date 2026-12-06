@@ -8,11 +8,12 @@ android {
         applicationId = "net.ryuya_dev.galleryonedrive"
         minSdk = 37
         targetSdk = 37
-        versionCode = 32
-        versionName = "0.3.6"
+        versionCode = 33
+        versionName = "0.3.7"
         manifestPlaceholders["appAuthRedirectScheme"] = "dev.ryuya.galleryonedrive"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    buildFeatures { buildConfig = true }
     buildTypes {
         release {
             isDebuggable = false
@@ -28,6 +29,7 @@ android {
 
 dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
+    implementation("org.luckypray:dexkit:2.3.0")
     implementation("com.google.android.material:material:1.14.0")
     implementation("androidx.work:work-runtime:2.11.2")
     implementation("net.openid:appauth:0.11.1")

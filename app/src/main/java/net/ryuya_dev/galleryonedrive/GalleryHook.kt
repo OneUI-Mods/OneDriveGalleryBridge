@@ -21,7 +21,10 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 class GalleryHook : XposedModule() {
     private var process = ""
     @Volatile private var albumBindings = emptyMap<Int, List<CloudAlbumCover>>()
-    override fun onModuleLoaded(param: ModuleLoadedParam) { process = param.processName }
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        process = param.processName
+        DexFeatureCache.configureModule(moduleApplicationInfo)
+    }
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (!param.isFirstPackage || param.packageName != GALLERY || process != GALLERY) {
@@ -32,16 +35,24 @@ class GalleryHook : XposedModule() {
         hook(attach).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             val result = chain.proceed()
             val app = chain.thisObject as? Application
-            if (app?.packageName == GALLERY) runCatching { installQueryHook(app, param.classLoader) }
-                .onFailure { Log.e(TAG, "Gallery query hook unavailable", it) }
+            if (app?.packageName == GALLERY) runCatching {
+                DexFeatureCache.withLazyBridge(app, app.applicationInfo.sourceDir) {
+                    installQueryHook(app, param.classLoader)
+                }
+            }.onFailure { Log.e(TAG, "Gallery query hook unavailable", it) }
             result
         }
     }
 
     private fun installQueryHook(app: Application, loader: ClassLoader) {
-        val params = Class.forName("com.samsung.android.gallery.database.dal.abstraction.query.QueryParams", false, loader)
+        val dex = GalleryDexResolvers.resolveQuery(app)
+        val params = Class.forName(
+            dex?.queryParams ?: "com.samsung.android.gallery.database.dal.abstraction.query.QueryParams",
+            false,
+            loader,
+        )
         val method = runCatching {
-            Class.forName("com.samsung.android.gallery.database.dal.ProviderMap", false, loader)
+            Class.forName(dex?.queryOwner ?: "com.samsung.android.gallery.database.dal.ProviderMap", false, loader)
                 .getDeclaredMethod("query", params)
         }.getOrElse {
             Class.forName("com.samsung.android.gallery.database.dal.DbCompat", false, loader)
@@ -87,18 +98,19 @@ class GalleryHook : XposedModule() {
             .onFailure { Log.e(TAG, "Gallery album file hook unavailable", it) }
         runCatching { installOnDemandMediaHook(app, loader) }
             .onFailure { Log.e(TAG, "Gallery on-demand media hook unavailable", it) }
-        runCatching { installGallerySettings(loader) }
+        runCatching { installGallerySettings(app, loader) }
             .onFailure { Log.e(TAG, "Gallery settings entry unavailable", it) }
         Log.i(TAG, "Gallery query bridge attached")
     }
 
-    private fun installGallerySettings(loader: ClassLoader) {
-        val owner = Class.forName("com.samsung.android.gallery.settings.ui.SettingFragment", false, loader)
+    private fun installGallerySettings(app: Application, loader: ClassLoader) {
+        val dex = GalleryDexResolvers.resolveSettings(app)
+        val owner = Class.forName(dex?.settingFragment ?: "com.samsung.android.gallery.settings.ui.SettingFragment", false, loader)
         val preference = Class.forName("androidx.preference.Preference", false, loader)
         val group = Class.forName("androidx.preference.PreferenceGroup", false, loader)
         val listener = Class.forName("androidx.preference.Preference\$OnPreferenceClickListener", false, loader)
         val builder = runCatching {
-            Class.forName("com.samsung.android.gallery.settings.widget.BasePreference", false, loader)
+            Class.forName(dex?.basePreference ?: "com.samsung.android.gallery.settings.widget.BasePreference", false, loader)
                 .getConstructor(Context::class.java)
         }.getOrElse { preference.getConstructor(Context::class.java) }
         val getScreen = owner.getMethod("getPreferenceScreen")
@@ -170,12 +182,13 @@ class GalleryHook : XposedModule() {
     }
 
     private fun installOnDemandMediaHook(app: Application, loader: ClassLoader) {
-        val owner = Class.forName("com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
-        val blackboard = Class.forName("com.samsung.android.gallery.support.blackboard.Blackboard", false, loader)
+        val dex = GalleryDexResolvers.resolveOnDemandMedia(app)
+        val owner = Class.forName(dex?.timeline ?: "com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
+        val blackboard = Class.forName(dex?.blackboard ?: "com.samsung.android.gallery.support.blackboard.Blackboard", false, loader)
         val method = owner.getDeclaredMethod("buildTempDataMapInternal", String::class.java,
             java.util.function.BooleanSupplier::class.java, blackboard, String::class.java)
-        val mediaItem = Class.forName("com.samsung.android.gallery.module.data.MediaItem", false, loader)
-        val itemLoader = Class.forName("com.samsung.android.gallery.module.data.MediaItemLoader", false, loader)
+        val mediaItem = Class.forName(dex?.mediaItem ?: "com.samsung.android.gallery.module.data.MediaItem", false, loader)
+        val itemLoader = Class.forName(dex?.mediaItemLoader ?: "com.samsung.android.gallery.module.data.MediaItemLoader", false, loader)
             .getMethod("load", Cursor::class.java)
         val getFileId = mediaItem.getMethod("getFileId")
         hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
@@ -201,17 +214,18 @@ class GalleryHook : XposedModule() {
     }
 
     private fun installAlbumFileIdsHook(app: Application, loader: ClassLoader) {
-        val owner = Class.forName("com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
-        val candidates = Class.forName("com.samsung.android.gallery.module.dataset.MediaDataEntire\$Candidates", false, loader)
+        val dex = GalleryDexResolvers.resolveAlbumFileIds(app)
+        val owner = Class.forName(dex?.timeline ?: "com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
+        val candidates = Class.forName(dex?.candidates ?: "com.samsung.android.gallery.module.dataset.MediaDataEntire\$Candidates", false, loader)
         val method = owner.getDeclaredMethod("preprocessCursors", Array<Cursor>::class.java, candidates)
         val getLocation = owner.getMethod("getLocationReference")
-        val collection = Class.forName("com.samsung.android.gallery.support.utils.CollectionCursor", false, loader)
+        val collection = Class.forName(dex?.collectionCursor ?: "com.samsung.android.gallery.support.utils.CollectionCursor", false, loader)
         val constructor = collection.getConstructor(String::class.java, java.util.Collection::class.java)
         val setExtras = collection.getMethod("setExtras", Bundle::class.java)
-        val params = Class.forName("com.samsung.android.gallery.database.dal.abstraction.query.QueryParams", false, loader)
+        val params = Class.forName(dex?.queryParams ?: "com.samsung.android.gallery.database.dal.abstraction.query.QueryParams", false, loader)
         val newQuery = params.getConstructor(String::class.java)
         val addAlbum = params.getMethod("addAlbumId", Int::class.javaPrimitiveType)
-        val dbQuery = Class.forName("com.samsung.android.gallery.database.dal.DbCompat", false, loader)
+        val dbQuery = Class.forName(dex?.dbCompat ?: "com.samsung.android.gallery.database.dal.DbCompat", false, loader)
             .getMethod("query", params)
         hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             try {
@@ -264,7 +278,8 @@ class GalleryHook : XposedModule() {
     }
 
     private fun installSecMpFileHook(app: Application, loader: ClassLoader) {
-        val owner = Class.forName("com.samsung.android.gallery.database.dal.mp.SecMpCompat", false, loader)
+        val dex = GalleryDexResolvers.resolveSecMpFile(app)
+        val owner = Class.forName(dex?.secMpCompat ?: "com.samsung.android.gallery.database.dal.mp.SecMpCompat", false, loader)
         val params = owner.getDeclaredField("mQueryParams").apply { isAccessible = true }
         val getKey = params.type.getMethod("getDbKey")
         val getIds = params.type.getMethod("getAlbumIdArray")
@@ -294,8 +309,9 @@ class GalleryHook : XposedModule() {
     }
 
     private fun installAlbumListHook(app: Application, loader: ClassLoader) {
-        val owner = Class.forName("com.samsung.android.gallery.module.dataset.MediaDataNested", false, loader)
-        val item = Class.forName("com.samsung.android.gallery.module.data.MediaItem", false, loader)
+        val dex = GalleryDexResolvers.resolveAlbumList(app)
+        val owner = Class.forName(dex?.mediaDataNested ?: "com.samsung.android.gallery.module.dataset.MediaDataNested", false, loader)
+        val item = Class.forName(dex?.mediaItem ?: "com.samsung.android.gallery.module.data.MediaItem", false, loader)
         val id = item.getMethod("getAlbumID")
         val fake = owner.getDeclaredMethod("createFakeList", Cursor::class.java,
             ArrayList::class.java, Boolean::class.javaPrimitiveType)
@@ -327,7 +343,8 @@ class GalleryHook : XposedModule() {
     }
 
     private fun installLocalAlbumHook(app: Application, loader: ClassLoader) {
-        val owner = Class.forName("com.samsung.android.gallery.database.dal.local.LocalAlbumsApi", false, loader)
+        val dex = GalleryDexResolvers.resolveLocalAlbum(app)
+        val owner = Class.forName(dex?.localAlbumsApi ?: "com.samsung.android.gallery.database.dal.local.LocalAlbumsApi", false, loader)
         val method = owner.getDeclaredMethod("getAlbumCursor", Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType)
@@ -350,8 +367,9 @@ class GalleryHook : XposedModule() {
     }
 
     private fun installThumbnailHook(app: Application, loader: ClassLoader) {
-        val request = Class.forName("com.samsung.android.gallery.module.thumbnail.type.ReqInfo", false, loader)
-        val owner = Class.forName("com.samsung.android.gallery.module.thumbnail.logic.UriThumbnailLoaderImpl", false, loader)
+        val dex = GalleryDexResolvers.resolveThumbnail(app)
+        val request = Class.forName(dex?.reqInfo ?: "com.samsung.android.gallery.module.thumbnail.type.ReqInfo", false, loader)
+        val owner = Class.forName(dex?.loader ?: "com.samsung.android.gallery.module.thumbnail.logic.UriThumbnailLoaderImpl", false, loader)
         val path = request.getField("path")
         val size = request.getField("targetSize")
         for (name in listOf("getImageThumbnail", "getVideoThumbnail")) {
