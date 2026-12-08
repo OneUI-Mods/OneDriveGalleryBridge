@@ -24,6 +24,10 @@ Install the new package, `net.ryuya_dev.galleryonedrive`, and enable it for Sams
 - Under **Menu → Settings → Sync with OneDrive** in Samsung Gallery, you can choose albums, enable automatic refresh, and set Wi-Fi and roaming preferences. The sync screen shows processed and known totals for folders and items. Totals update as folders are discovered.
 - Bridge connects directly to Microsoft Graph and works independently of Samsung Gallery's former OneDrive sync service.
 
+## Compatibility and updates
+
+Samsung Gallery integration targets are resolved dynamically per feature via DexKit and cached persistently per Gallery version. After Samsung Gallery updates, features whose expected structure still matches continue working automatically, while unmatched features safely skip applying. Only the main Samsung Gallery process is hooked; auxiliary processes are detached.
+
 ## Build
 
 Use Android SDK 37.2, Build Tools 37.0.0, and JDK 17 or later.
