@@ -83,4 +83,10 @@
     <string name="sync_local_error">内部ストレージのDCIMまたはPictures内のフォルダを選び、アクセスを許可してください。</string>
     <string name="sync_saved">同期設定を保存しました。</string>
     <string name="sync_failed">同期を完了できませんでした。接続を確認して再試行してください。</string>
+    <string name="bridge_guard_title">クラッシュ保護</string>
+    <string name="bridge_guard_active">正常動作中。Samsungギャラリーが連続クラッシュした場合は自動的にフックを停止します。</string>
+    <string name="bridge_guard_warning">正常動作中（安定確認前の異常終了 %1$d回を記録）。</string>
+    <string name="bridge_guard_blocked">%1$d回連続のクラッシュを検知したためフックを停止中です。更新または手動リセットで再開できます。</string>
+    <string name="bridge_guard_reset">保護状態をリセット</string>
+    <string name="bridge_guard_reset_done">保護状態をリセットしました。Samsungギャラリーを開き直すと反映されます。</string>
 </resources>

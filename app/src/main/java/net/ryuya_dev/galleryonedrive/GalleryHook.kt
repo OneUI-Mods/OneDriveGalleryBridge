@@ -2,25 +2,38 @@ package net.ryuya_dev.galleryonedrive
 
 import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.database.MergeCursor
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import java.text.Normalizer
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 
-/** Adds bridge-owned rows only inside Samsung Gallery; no Samsung database writes. */
+/** Samsung Gallery 内にのみ OneDrive 連携行を追加するフック（Samsung DB への書き込みは行わない）。 */
 class GalleryHook : XposedModule() {
     private var process = ""
     @Volatile private var albumBindings = emptyMap<Int, List<CloudAlbumCover>>()
+    private val attached = AtomicBoolean(false)
+    private val installedFeatures = ConcurrentHashMap.newKeySet<String>()
+    private val worker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "GalleryBridgeDexWorker").apply { isDaemon = true }
+    }
+
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         process = param.processName
         DexFeatureCache.configureModule(moduleApplicationInfo)
@@ -35,17 +48,124 @@ class GalleryHook : XposedModule() {
         hook(attach).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             val result = chain.proceed()
             val app = chain.thisObject as? Application
-            if (app?.packageName == GALLERY) runCatching {
-                DexFeatureCache.withLazyBridge(app, app.applicationInfo.sourceDir) {
-                    installQueryHook(app, param.classLoader)
-                }
-            }.onFailure { Log.e(TAG, "Gallery query hook unavailable", it) }
+            if (app?.packageName == GALLERY && attached.compareAndSet(false, true)) {
+                runCatching {
+                    initializeGalleryBridge(app, param.classLoader)
+                }.onFailure { Log.e(TAG, "Gallery bridge initialization unavailable", it) }
+            }
             result
         }
     }
 
-    private fun installQueryHook(app: Application, loader: ClassLoader) {
-        val dex = GalleryDexResolvers.resolveQuery(app)
+    /** CrashGuard 判定・1 回 IPC キャッシュ一括取得・ヒット分同期適用・ミス分バックグラウンド解析を実行する。 */
+    private fun initializeGalleryBridge(app: Application, loader: ClassLoader) {
+        val hostVersion = runCatching {
+            app.packageManager.getPackageInfo(
+                GALLERY,
+                PackageManager.PackageInfoFlags.of(0),
+            ).longVersionCode
+        }.getOrDefault(0L)
+        val moduleVersion = BuildConfig.VERSION_CODE
+        val fingerprint = Build.FINGERPRINT
+
+        val guard = GalleryCrashGuard.forContext(app)
+        val remoteResetEpoch = GalleryGuardStore.fetchRemoteResetEpoch(app)
+        val decision = runCatching {
+            guard.beginLaunch(moduleVersion, hostVersion, fingerprint, remoteResetEpoch)
+        }.getOrElse { error ->
+            Log.w(TAG, "CrashGuard storage unavailable, continuing safely", error)
+            GalleryCrashGuard.LaunchDecision(
+                allowed = true,
+                blocked = false,
+                crashCount = 0,
+                resetEpoch = remoteResetEpoch,
+            )
+        }
+
+        worker.execute {
+            GalleryGuardStore.reportRemoteStatus(
+                context = app,
+                blocked = decision.blocked,
+                crashCount = decision.crashCount,
+                resetEpoch = decision.resetEpoch,
+                moduleVersion = moduleVersion,
+                hostVersion = hostVersion,
+                fingerprint = fingerprint,
+            )
+        }
+
+        if (!decision.allowed) {
+            Log.w(TAG, "Gallery bridge paused by CrashGuard (crashes=${decision.crashCount})")
+            return
+        }
+
+        // 起動後 15 秒の安定動作を確認できたらメインスレッド応答確認のうえワーカーで healthy() を記録する。
+        Handler(Looper.getMainLooper()).postDelayed({
+            worker.execute {
+                runCatching {
+                    val state = guard.healthy()
+                    GalleryGuardStore.reportRemoteStatus(
+                        context = app,
+                        blocked = state.blocked,
+                        crashCount = state.crashCount,
+                        resetEpoch = state.resetEpoch,
+                        moduleVersion = moduleVersion,
+                        hostVersion = hostVersion,
+                        fingerprint = fingerprint,
+                    )
+                }.onFailure { Log.w(TAG, "CrashGuard healthy update skipped", it) }
+            }
+        }, GalleryCrashGuard.HEALTHY_DELAY_MS)
+
+        // 1 回の unstable ContentProvider IPC で全 8 機能のキャッシュを一括取得する。
+        val hitFeatures = DexFeatureCache.readBatch(app, GalleryDexResolvers.ALL_FEATURES)
+        for (feature in GalleryDexResolvers.ALL_FEATURES) {
+            if (feature in hitFeatures) {
+                installFeature(app, loader, feature, allowScan = false)
+            }
+        }
+
+        val missedFeatures = GalleryDexResolvers.ALL_FEATURES.filterNot { it in hitFeatures }
+        if (missedFeatures.isEmpty()) {
+            Log.i(TAG, "Gallery bridge attached synchronously from cache (${hitFeatures.size} features)")
+            return
+        }
+
+        // キャッシュミス時はメインスレッドで同期スキャンせず、LazyBridge 共有のままバックグラウンドで解析する。
+        worker.execute {
+            runCatching {
+                DexFeatureCache.withLazyBridge(app, app.applicationInfo.sourceDir) {
+                    for (feature in missedFeatures) {
+                        installFeature(app, loader, feature, allowScan = true)
+                    }
+                }
+                Log.i(TAG, "Gallery bridge background scan finished (${missedFeatures.size} features)")
+            }.onFailure { Log.e(TAG, "Gallery bridge background DexKit scan failed", it) }
+        }
+    }
+
+    private fun installFeature(app: Application, loader: ClassLoader, feature: String, allowScan: Boolean) {
+        if (!installedFeatures.add(feature)) return
+        val outcome = runCatching {
+            when (feature) {
+                GalleryDexResolvers.FEATURE_QUERY -> installQueryHook(app, loader, allowScan)
+                GalleryDexResolvers.FEATURE_THUMBNAIL -> installThumbnailHook(app, loader, allowScan)
+                GalleryDexResolvers.FEATURE_LOCAL_ALBUM -> installLocalAlbumHook(app, loader, allowScan)
+                GalleryDexResolvers.FEATURE_ALBUM_LIST -> installAlbumListHook(app, loader, allowScan)
+                GalleryDexResolvers.FEATURE_SECMP_FILE -> installSecMpFileHook(app, loader, allowScan)
+                GalleryDexResolvers.FEATURE_ALBUM_FILE_IDS -> installAlbumFileIdsHook(app, loader, allowScan)
+                GalleryDexResolvers.FEATURE_ONDEMAND_MEDIA -> installOnDemandMediaHook(app, loader, allowScan)
+                GalleryDexResolvers.FEATURE_SETTINGS -> installGallerySettings(app, loader, allowScan)
+            }
+        }
+        outcome.onFailure {
+            installedFeatures.remove(feature)
+            Log.e(TAG, "Gallery hook unavailable ($feature)", it)
+        }
+    }
+
+    private fun installQueryHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+        val dex = GalleryDexResolvers.resolveQuery(app, allowScan)
         val params = Class.forName(
             dex?.queryParams ?: "com.samsung.android.gallery.database.dal.abstraction.query.QueryParams",
             false,
@@ -86,25 +206,11 @@ class GalleryHook : XposedModule() {
                 result
             }
         }
-        runCatching { installThumbnailHook(app, loader) }
-            .onFailure { Log.e(TAG, "Gallery thumbnail hook unavailable", it) }
-        runCatching { installLocalAlbumHook(app, loader) }
-            .onFailure { Log.e(TAG, "Gallery local album hook unavailable", it) }
-        runCatching { installAlbumListHook(app, loader) }
-            .onFailure { Log.e(TAG, "Gallery album list diagnostics unavailable", it) }
-        runCatching { installSecMpFileHook(app, loader) }
-            .onFailure { Log.e(TAG, "Gallery media query hook unavailable", it) }
-        runCatching { installAlbumFileIdsHook(app, loader) }
-            .onFailure { Log.e(TAG, "Gallery album file hook unavailable", it) }
-        runCatching { installOnDemandMediaHook(app, loader) }
-            .onFailure { Log.e(TAG, "Gallery on-demand media hook unavailable", it) }
-        runCatching { installGallerySettings(app, loader) }
-            .onFailure { Log.e(TAG, "Gallery settings entry unavailable", it) }
         Log.i(TAG, "Gallery query bridge attached")
     }
 
-    private fun installGallerySettings(app: Application, loader: ClassLoader) {
-        val dex = GalleryDexResolvers.resolveSettings(app)
+    private fun installGallerySettings(app: Application, loader: ClassLoader, allowScan: Boolean) {
+        val dex = GalleryDexResolvers.resolveSettings(app, allowScan)
         val owner = Class.forName(dex?.settingFragment ?: "com.samsung.android.gallery.settings.ui.SettingFragment", false, loader)
         val preference = Class.forName("androidx.preference.Preference", false, loader)
         val group = Class.forName("androidx.preference.PreferenceGroup", false, loader)
@@ -165,8 +271,14 @@ class GalleryHook : XposedModule() {
 
     private fun openBridgeSettings(activity: android.app.Activity) {
         runCatching {
-            val bundle = activity.contentResolver.call(CloudCatalogProvider.ALBUMS,
-                CloudCatalogProvider.OPEN_SETTINGS, null, null)
+            val client = checkNotNull(
+                activity.contentResolver.acquireUnstableContentProviderClient(CloudCatalogProvider.AUTHORITY)
+            )
+            val bundle = try {
+                client.call(CloudCatalogProvider.OPEN_SETTINGS, null, null)
+            } finally {
+                runCatching { client.close() }
+            }
             val ticket = checkNotNull(bundle?.getParcelable(CloudCatalogProvider.SETTINGS_TICKET,
                 android.app.PendingIntent::class.java))
             val options = android.app.ActivityOptions.makeBasic().setPendingIntentBackgroundActivityStartMode(
@@ -181,8 +293,8 @@ class GalleryHook : XposedModule() {
         }
     }
 
-    private fun installOnDemandMediaHook(app: Application, loader: ClassLoader) {
-        val dex = GalleryDexResolvers.resolveOnDemandMedia(app)
+    private fun installOnDemandMediaHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+        val dex = GalleryDexResolvers.resolveOnDemandMedia(app, allowScan)
         val owner = Class.forName(dex?.timeline ?: "com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
         val blackboard = Class.forName(dex?.blackboard ?: "com.samsung.android.gallery.support.blackboard.Blackboard", false, loader)
         val method = owner.getDeclaredMethod("buildTempDataMapInternal", String::class.java,
@@ -213,8 +325,8 @@ class GalleryHook : XposedModule() {
         }
     }
 
-    private fun installAlbumFileIdsHook(app: Application, loader: ClassLoader) {
-        val dex = GalleryDexResolvers.resolveAlbumFileIds(app)
+    private fun installAlbumFileIdsHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+        val dex = GalleryDexResolvers.resolveAlbumFileIds(app, allowScan)
         val owner = Class.forName(dex?.timeline ?: "com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
         val candidates = Class.forName(dex?.candidates ?: "com.samsung.android.gallery.module.dataset.MediaDataEntire\$Candidates", false, loader)
         val method = owner.getDeclaredMethod("preprocessCursors", Array<Cursor>::class.java, candidates)
@@ -277,8 +389,8 @@ class GalleryHook : XposedModule() {
         }
     }
 
-    private fun installSecMpFileHook(app: Application, loader: ClassLoader) {
-        val dex = GalleryDexResolvers.resolveSecMpFile(app)
+    private fun installSecMpFileHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+        val dex = GalleryDexResolvers.resolveSecMpFile(app, allowScan)
         val owner = Class.forName(dex?.secMpCompat ?: "com.samsung.android.gallery.database.dal.mp.SecMpCompat", false, loader)
         val params = owner.getDeclaredField("mQueryParams").apply { isAccessible = true }
         val getKey = params.type.getMethod("getDbKey")
@@ -308,8 +420,8 @@ class GalleryHook : XposedModule() {
         }
     }
 
-    private fun installAlbumListHook(app: Application, loader: ClassLoader) {
-        val dex = GalleryDexResolvers.resolveAlbumList(app)
+    private fun installAlbumListHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+        val dex = GalleryDexResolvers.resolveAlbumList(app, allowScan)
         val owner = Class.forName(dex?.mediaDataNested ?: "com.samsung.android.gallery.module.dataset.MediaDataNested", false, loader)
         val item = Class.forName(dex?.mediaItem ?: "com.samsung.android.gallery.module.data.MediaItem", false, loader)
         val id = item.getMethod("getAlbumID")
@@ -342,8 +454,8 @@ class GalleryHook : XposedModule() {
         }
     }
 
-    private fun installLocalAlbumHook(app: Application, loader: ClassLoader) {
-        val dex = GalleryDexResolvers.resolveLocalAlbum(app)
+    private fun installLocalAlbumHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+        val dex = GalleryDexResolvers.resolveLocalAlbum(app, allowScan)
         val owner = Class.forName(dex?.localAlbumsApi ?: "com.samsung.android.gallery.database.dal.local.LocalAlbumsApi", false, loader)
         val method = owner.getDeclaredMethod("getAlbumCursor", Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
@@ -366,8 +478,8 @@ class GalleryHook : XposedModule() {
         }
     }
 
-    private fun installThumbnailHook(app: Application, loader: ClassLoader) {
-        val dex = GalleryDexResolvers.resolveThumbnail(app)
+    private fun installThumbnailHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+        val dex = GalleryDexResolvers.resolveThumbnail(app, allowScan)
         val request = Class.forName(dex?.reqInfo ?: "com.samsung.android.gallery.module.thumbnail.type.ReqInfo", false, loader)
         val owner = Class.forName(dex?.loader ?: "com.samsung.android.gallery.module.thumbnail.logic.UriThumbnailLoaderImpl", false, loader)
         val path = request.getField("path")

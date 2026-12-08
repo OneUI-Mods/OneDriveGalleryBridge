@@ -1,7 +1,10 @@
 package net.ryuya_dev.galleryonedrive
 
+import android.content.ContentProviderClient
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
@@ -18,20 +21,43 @@ import java.util.zip.ZipFile
  */
 internal object DexFeatureCache {
     private const val TAG = "OneDriveGalleryBridge"
+    const val SCHEMA_VERSION = 2
     const val METHOD_READ = "dexkit_cache_read"
+    const val METHOD_READ_BATCH = "dexkit_cache_read_batch"
     const val METHOD_WRITE = "dexkit_cache_write"
     const val KEY_CACHE_KEY = "dexkit_cache_key"
+    const val KEY_CACHE_KEYS = "dexkit_cache_keys"
+    const val KEY_ENTRIES = "dexkit_entries"
     const val KEY_HIT = "dexkit_hit"
     const val KEY_STATE = "dexkit_state"
     const val KEY_KEYS = "dexkit_keys"
     const val KEY_VALUES = "dexkit_values"
 
-    private const val STATE_READY = "ready"
-    private const val STATE_MISSING = "missing"
+    internal const val STATE_READY = "ready"
+    internal const val STATE_MISSING = "missing"
     private const val PREFS_NAME = "dexkit_feature_cache"
-    private const val MAX_STORED_ENTRIES = 64
+    internal const val MAX_STORED_ENTRIES = 64
 
-    private data class CachedEntry(val state: String, val bindings: Map<String, String>)
+    /** 個々の APK ファイルの識別情報。 */
+    internal data class ApkFileIdentity(
+        val path: String,
+        val length: Long,
+        val lastModified: Long,
+    )
+
+    /** ホストパッケージの世代識別情報（バージョン・更新時刻・全 APK）。 */
+    internal data class HostIdentity(
+        val versionCode: Long,
+        val lastUpdateTime: Long,
+        val apks: List<ApkFileIdentity>,
+        val primaryApkPath: String,
+    )
+
+    internal data class CachedEntry(
+        val state: String,
+        val bindings: Map<String, String>,
+        val updatedAtMs: Long = 0L,
+    )
 
     private class LazyBridge(val apkPath: String, val context: Context?) : AutoCloseable {
         private var bridge: DexKitBridge? = null
@@ -121,29 +147,130 @@ internal object DexFeatureCache {
         nativeLoaded = true
     }
 
-    internal fun buildKey(feature: String, apkPath: String, lastModified: Long, length: Long, moduleVersion: Int): String =
-        "$feature|$moduleVersion|$length|$lastModified|$apkPath"
+    /**
+     * スキーマ版・モジュール版・SDK_INT・Build.FINGERPRINT・ホスト longVersionCode・
+     * ホスト lastUpdateTime・全 APK (sourceDir + splitSourceDirs) を含めた世代キャッシュキーを構築する。
+     */
+    internal fun buildKey(
+        feature: String,
+        schemaVersion: Int,
+        moduleVersion: Int,
+        sdkInt: Int,
+        fingerprint: String,
+        hostVersionCode: Long,
+        hostLastUpdateTime: Long,
+        apks: List<ApkFileIdentity>,
+    ): String {
+        val apkPart = apks
+            .sortedBy { it.path }
+            .joinToString(";") { "${it.path}:${it.length}:${it.lastModified}" }
+        return "$feature|s$schemaVersion|m$moduleVersion|sdk$sdkInt|$fingerprint|hv$hostVersionCode|hu$hostLastUpdateTime|$apkPart"
+    }
 
-    /** 機能単位で DexKit 解析を実行またはキャッシュから復元する。 */
+    private fun collectHostIdentity(context: Context?, fallbackApkPath: String?): HostIdentity? {
+        val appInfo = context?.applicationInfo
+        val paths = LinkedHashSet<String>()
+        appInfo?.sourceDir?.takeIf { it.isNotEmpty() }?.let(paths::add)
+        appInfo?.splitSourceDirs?.forEach { split ->
+            if (!split.isNullOrEmpty()) paths.add(split)
+        }
+        fallbackApkPath?.takeIf { it.isNotEmpty() }?.let(paths::add)
+
+        val apks = paths.mapNotNull { path ->
+            val file = File(path)
+            if (file.isFile && file.canRead()) {
+                ApkFileIdentity(file.path, file.length(), file.lastModified())
+            } else {
+                null
+            }
+        }
+        if (apks.isEmpty()) return null
+        val primary = fallbackApkPath?.takeIf { path -> apks.any { it.path == path } }
+            ?: appInfo?.sourceDir?.takeIf { path -> apks.any { it.path == path } }
+            ?: apks.first().path
+
+        val packageInfo = runCatching {
+            context?.packageManager?.getPackageInfo(
+                context.packageName,
+                PackageManager.PackageInfoFlags.of(0),
+            )
+        }.getOrNull()
+
+        return HostIdentity(
+            versionCode = packageInfo?.longVersionCode ?: 0L,
+            lastUpdateTime = packageInfo?.lastUpdateTime ?: 0L,
+            apks = apks,
+            primaryApkPath = primary,
+        )
+    }
+
+    private fun currentKey(feature: String, identity: HostIdentity): String = buildKey(
+        feature = feature,
+        schemaVersion = SCHEMA_VERSION,
+        moduleVersion = BuildConfig.VERSION_CODE,
+        sdkInt = Build.VERSION.SDK_INT,
+        fingerprint = Build.FINGERPRINT,
+        hostVersionCode = identity.versionCode,
+        hostLastUpdateTime = identity.lastUpdateTime,
+        apks = identity.apks,
+    )
+
+    /**
+     * 複数機能のキャッシュを 1 回の unstable ContentProvider IPC でまとめて読み出し、
+     * メモリキャッシュへ展開した上でヒットした機能名セットを返す。
+     */
+    fun readBatch(context: Context, features: List<String>): Set<String> {
+        if (features.isEmpty()) return emptySet()
+        val identity = collectHostIdentity(context, context.applicationInfo.sourceDir) ?: return emptySet()
+        val hits = LinkedHashSet<String>()
+        val missingKeys = ArrayList<String>()
+        val keyToFeature = LinkedHashMap<String, String>()
+
+        for (feature in features) {
+            val key = currentKey(feature, identity)
+            if (memory.containsKey(key)) {
+                hits.add(feature)
+            } else {
+                missingKeys.add(key)
+                keyToFeature[key] = feature
+            }
+        }
+        if (missingKeys.isEmpty()) return hits
+
+        val remote = readBatchRemote(context, missingKeys)
+        for ((key, entry) in remote) {
+            memory[key] = entry
+            keyToFeature[key]?.let(hits::add)
+        }
+        return hits
+    }
+
+    /**
+     * 機能単位で DexKit 解析を実行またはキャッシュから復元する。
+     * `allowScan = false` の場合はキャッシュヒット時のみ結果を返し、スキャンは一切行わない。
+     */
     fun resolve(
         context: Context?,
         apkPath: String?,
         feature: String,
+        allowScan: Boolean = true,
         scan: (DexKitBridge) -> Map<String, String>?,
     ): Map<String, String>? {
-        val apk = apkPath?.takeIf { it.isNotEmpty() }?.let(::File)?.takeIf { it.isFile && it.canRead() }
-            ?: return null
-        val key = buildKey(feature, apk.path, apk.lastModified(), apk.length(), BuildConfig.VERSION_CODE)
+        val identity = collectHostIdentity(context, apkPath) ?: return null
+        val key = currentKey(feature, identity)
 
         memory[key]?.let { cached ->
             return cached.bindings.takeIf { cached.state == STATE_READY }
         }
+        if (!allowScan) return null
+
         val persisted = context?.let { readRemote(it, key) }
         if (persisted != null) {
             memory[key] = persisted
             return persisted.bindings.takeIf { persisted.state == STATE_READY }
         }
 
+        val apk = File(identity.primaryApkPath)
         val entry = runCatching {
             val shared = activeBridge.get()?.takeIf { it.apkPath == apk.path }
             val found = if (shared != null) {
@@ -155,12 +282,13 @@ internal object DexFeatureCache {
                     scan(bridge)
                 }
             }
+            val now = System.currentTimeMillis()
             if (found != null && found.isNotEmpty()) {
                 Log.i(TAG, "DEXKIT_RESOLVED feature=$feature bindings=${found.size}")
-                CachedEntry(STATE_READY, found)
+                CachedEntry(STATE_READY, found, now)
             } else {
                 Log.w(TAG, "DEXKIT_UNMATCHED feature=$feature apk=${apk.name}")
-                CachedEntry(STATE_MISSING, emptyMap())
+                CachedEntry(STATE_MISSING, emptyMap(), now)
             }
         }.onFailure { error ->
             Log.w(TAG, "DEXKIT_FAILED feature=$feature ${error.javaClass.simpleName}: ${error.message}")
@@ -171,15 +299,53 @@ internal object DexFeatureCache {
         return entry.bindings.takeIf { entry.state == STATE_READY }
     }
 
+    private inline fun <T> withUnstableProvider(
+        context: Context,
+        block: (ContentProviderClient) -> T,
+    ): T? {
+        val client = runCatching {
+            context.contentResolver.acquireUnstableContentProviderClient(CloudCatalogProvider.AUTHORITY)
+        }.getOrNull() ?: return null
+        return try {
+            block(client)
+        } catch (error: Throwable) {
+            Log.w(TAG, "DexKit cache IPC skipped: ${error.javaClass.simpleName}")
+            null
+        } finally {
+            runCatching { client.close() }
+        }
+    }
+
     private fun readRemote(context: Context, key: String): CachedEntry? {
-        val reply = runCatching {
-            context.contentResolver.call(
-                CloudCatalogProvider.ALBUMS,
+        val reply = withUnstableProvider(context) { client ->
+            client.call(
                 METHOD_READ,
                 null,
                 Bundle().apply { putString(KEY_CACHE_KEY, key) },
             )
-        }.getOrNull() ?: return null
+        } ?: return null
+        return parseReplyBundle(reply)
+    }
+
+    private fun readBatchRemote(context: Context, keys: List<String>): Map<String, CachedEntry> {
+        val reply = withUnstableProvider(context) { client ->
+            client.call(
+                METHOD_READ_BATCH,
+                null,
+                Bundle().apply { putStringArrayList(KEY_CACHE_KEYS, ArrayList(keys)) },
+            )
+        } ?: return emptyMap()
+        val entriesBundle = reply.getBundle(KEY_ENTRIES) ?: return emptyMap()
+        val result = LinkedHashMap<String, CachedEntry>()
+        for (key in keys) {
+            val itemBundle = entriesBundle.getBundle(key) ?: continue
+            val parsed = parseReplyBundle(itemBundle) ?: continue
+            result[key] = parsed
+        }
+        return result
+    }
+
+    private fun parseReplyBundle(reply: Bundle): CachedEntry? {
         if (!reply.getBoolean(KEY_HIT, false)) return null
         val state = reply.getString(KEY_STATE) ?: return null
         val keys = reply.getStringArrayList(KEY_KEYS).orEmpty()
@@ -191,15 +357,14 @@ internal object DexFeatureCache {
     }
 
     private fun writeRemote(context: Context, key: String, entry: CachedEntry) {
-        runCatching {
-            val keys = ArrayList<String>(entry.bindings.size)
-            val values = ArrayList<String>(entry.bindings.size)
-            for ((k, v) in entry.bindings) {
-                keys.add(k)
-                values.add(v)
-            }
-            context.contentResolver.call(
-                CloudCatalogProvider.ALBUMS,
+        val keys = ArrayList<String>(entry.bindings.size)
+        val values = ArrayList<String>(entry.bindings.size)
+        for ((k, v) in entry.bindings) {
+            keys.add(k)
+            values.add(v)
+        }
+        withUnstableProvider(context) { client ->
+            client.call(
                 METHOD_WRITE,
                 null,
                 Bundle().apply {
@@ -215,8 +380,27 @@ internal object DexFeatureCache {
     @Synchronized
     fun readFromStore(context: Context, key: String): Bundle {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(key, null) ?: return Bundle().apply { putBoolean(KEY_HIT, false) }
-        val decoded = decode(raw) ?: return Bundle().apply { putBoolean(KEY_HIT, false) }
+        val decoded = readFromPreferences(prefs, key)
+            ?: return Bundle().apply { putBoolean(KEY_HIT, false) }
+        return encodeReplyBundle(decoded)
+    }
+
+    /** 複数キーのキャッシュを 1 回のストア参照でまとめて返す。 */
+    @Synchronized
+    fun readBatchFromStore(context: Context, keys: List<String>): Bundle {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val entries = Bundle()
+        for (key in keys) {
+            if (key.isEmpty()) continue
+            val decoded = readFromPreferences(prefs, key) ?: continue
+            entries.putBundle(key, encodeReplyBundle(decoded))
+        }
+        return Bundle().apply {
+            putBundle(KEY_ENTRIES, entries)
+        }
+    }
+
+    private fun encodeReplyBundle(decoded: CachedEntry): Bundle {
         val keys = ArrayList<String>(decoded.bindings.size)
         val values = ArrayList<String>(decoded.bindings.size)
         for ((k, v) in decoded.bindings) {
@@ -232,28 +416,79 @@ internal object DexFeatureCache {
     }
 
     @Synchronized
-    fun writeToStore(context: Context, key: String, state: String, keys: List<String>, values: List<String>) {
-        if (keys.size != values.size) return
+    fun writeToStore(
+        context: Context,
+        key: String,
+        state: String,
+        keys: List<String>,
+        values: List<String>,
+    ) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val edit = prefs.edit()
-        val featurePrefix = key.substringBefore('|') + "|"
-        for (existing in prefs.all.keys) {
-            if (existing != key && existing.startsWith(featurePrefix)) edit.remove(existing)
-        }
-        if (prefs.all.size >= MAX_STORED_ENTRIES) edit.clear()
-        val map = LinkedHashMap<String, String>(keys.size)
-        for (i in keys.indices) map[keys[i]] = values[i]
-        edit.putString(key, encode(CachedEntry(state, map))).apply()
+        writeToPreferences(prefs, key, state, keys, values, System.currentTimeMillis())
     }
 
-    private fun encode(entry: CachedEntry): String = buildString {
+    internal fun readFromPreferences(prefs: SharedPreferences, key: String): CachedEntry? {
+        val raw = prefs.getString(key, null) ?: return null
+        return decode(raw)
+    }
+
+    /**
+     * 同一機能の古い世代エントリを削除し、上限（64 件）超過時は全消去ではなく
+     * 最も古いエントリのみを削除して `commit()` で同期永続化する。
+     */
+    internal fun writeToPreferences(
+        prefs: SharedPreferences,
+        key: String,
+        state: String,
+        keys: List<String>,
+        values: List<String>,
+        nowMs: Long = System.currentTimeMillis(),
+        maxEntries: Int = MAX_STORED_ENTRIES,
+    ): Boolean {
+        if (keys.size != values.size || key.isEmpty()) return false
+        val edit = prefs.edit()
+        val featurePrefix = key.substringBefore('|') + "|"
+        val snapshot = prefs.all
+        val remaining = ArrayList<Pair<String, Long>>()
+
+        for ((existingKey, rawValue) in snapshot) {
+            if (existingKey == key) continue
+            if (existingKey.startsWith(featurePrefix)) {
+                edit.remove(existingKey)
+            } else {
+                val ts = (rawValue as? String)?.let(::decode)?.updatedAtMs ?: 0L
+                remaining.add(existingKey to ts)
+            }
+        }
+
+        val allowedExisting = (maxEntries - 1).coerceAtLeast(0)
+        if (remaining.size > allowedExisting) {
+            val evictCount = remaining.size - allowedExisting
+            remaining
+                .sortedWith(compareBy<Pair<String, Long>> { it.second }.thenBy { it.first })
+                .take(evictCount)
+                .forEach { (evictKey, _) -> edit.remove(evictKey) }
+        }
+
+        val map = LinkedHashMap<String, String>(keys.size)
+        for (i in keys.indices) map[keys[i]] = values[i]
+        edit.putString(key, encode(CachedEntry(state, map, nowMs)))
+        return edit.commit()
+    }
+
+    internal fun encode(entry: CachedEntry): String = buildString {
         append(entry.state)
+        if (entry.updatedAtMs > 0L) append('|').append(entry.updatedAtMs)
         for ((k, v) in entry.bindings) append('\n').append(k).append('=').append(v)
     }
 
-    private fun decode(raw: String): CachedEntry? {
+    internal fun decode(raw: String): CachedEntry? {
         val lines = raw.split('\n')
-        val state = lines.firstOrNull()?.takeIf { it == STATE_READY || it == STATE_MISSING } ?: return null
+        val header = lines.firstOrNull() ?: return null
+        val sepIndex = header.indexOf('|')
+        val state = if (sepIndex >= 0) header.substring(0, sepIndex) else header
+        if (state != STATE_READY && state != STATE_MISSING) return null
+        val updatedAt = if (sepIndex >= 0) header.substring(sepIndex + 1).toLongOrNull() ?: 0L else 0L
         val bindings = LinkedHashMap<String, String>()
         for (index in 1 until lines.size) {
             val line = lines[index]
@@ -261,6 +496,6 @@ internal object DexFeatureCache {
             if (sep <= 0) continue
             bindings[line.substring(0, sep)] = line.substring(sep + 1)
         }
-        return CachedEntry(state, bindings)
+        return CachedEntry(state, bindings, updatedAt)
     }
 }

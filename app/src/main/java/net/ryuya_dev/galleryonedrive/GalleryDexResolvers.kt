@@ -7,6 +7,27 @@ import android.content.Context
  * 各フック機能ごとに独立したキャッシュエントリでクラス・メソッド構造を解決する。
  */
 internal object GalleryDexResolvers {
+    const val FEATURE_QUERY = "gallery_query"
+    const val FEATURE_THUMBNAIL = "gallery_thumbnail"
+    const val FEATURE_LOCAL_ALBUM = "gallery_local_album"
+    const val FEATURE_ALBUM_LIST = "gallery_album_list"
+    const val FEATURE_SECMP_FILE = "gallery_secmp_file"
+    const val FEATURE_ALBUM_FILE_IDS = "gallery_album_file_ids"
+    const val FEATURE_ONDEMAND_MEDIA = "gallery_ondemand_media"
+    const val FEATURE_SETTINGS = "gallery_settings"
+
+    /** 起動時に一括読み出し・バックグラウンド解決する全機能キー一覧。 */
+    val ALL_FEATURES: List<String> = listOf(
+        FEATURE_QUERY,
+        FEATURE_THUMBNAIL,
+        FEATURE_LOCAL_ALBUM,
+        FEATURE_ALBUM_LIST,
+        FEATURE_SECMP_FILE,
+        FEATURE_ALBUM_FILE_IDS,
+        FEATURE_ONDEMAND_MEDIA,
+        FEATURE_SETTINGS,
+    )
+
     data class QueryBindings(val queryParams: String, val queryOwner: String)
     data class ThumbnailBindings(val reqInfo: String, val loader: String)
     data class LocalAlbumBindings(val localAlbumsApi: String)
@@ -28,8 +49,13 @@ internal object GalleryDexResolvers {
     data class SettingsBindings(val settingFragment: String, val basePreference: String?)
 
     /** 機能: gallery_query */
-    fun resolveQuery(context: Context): QueryBindings? {
-        val raw = DexFeatureCache.resolve(context, context.applicationInfo.sourceDir, "gallery_query") { bridge ->
+    fun resolveQuery(context: Context, allowScan: Boolean = true): QueryBindings? {
+        val raw = DexFeatureCache.resolve(
+            context = context,
+            apkPath = context.applicationInfo.sourceDir,
+            feature = FEATURE_QUERY,
+            allowScan = allowScan,
+        ) { bridge ->
             val params = bridge.findClass {
                 searchPackages("com.samsung.android.gallery.database.dal")
                 matcher {
@@ -54,7 +80,7 @@ internal object GalleryDexResolvers {
                 matcher {
                     methods { add { name = "query"; paramTypes(params); returnType = "android.database.Cursor" } }
                 }
-            }.firstOrNull()?.name ?: return@resolve null
+            }.singleOrNull()?.name ?: return@resolve null
 
             mapOf("params" to params, "owner" to owner)
         } ?: return null
@@ -62,8 +88,13 @@ internal object GalleryDexResolvers {
     }
 
     /** 機能: gallery_thumbnail */
-    fun resolveThumbnail(context: Context): ThumbnailBindings? {
-        val raw = DexFeatureCache.resolve(context, context.applicationInfo.sourceDir, "gallery_thumbnail") { bridge ->
+    fun resolveThumbnail(context: Context, allowScan: Boolean = true): ThumbnailBindings? {
+        val raw = DexFeatureCache.resolve(
+            context = context,
+            apkPath = context.applicationInfo.sourceDir,
+            feature = FEATURE_THUMBNAIL,
+            allowScan = allowScan,
+        ) { bridge ->
             val req = bridge.findClass {
                 searchPackages("com.samsung.android.gallery.module.thumbnail")
                 matcher {
@@ -92,8 +123,13 @@ internal object GalleryDexResolvers {
     }
 
     /** 機能: gallery_local_album */
-    fun resolveLocalAlbum(context: Context): LocalAlbumBindings? {
-        val raw = DexFeatureCache.resolve(context, context.applicationInfo.sourceDir, "gallery_local_album") { bridge ->
+    fun resolveLocalAlbum(context: Context, allowScan: Boolean = true): LocalAlbumBindings? {
+        val raw = DexFeatureCache.resolve(
+            context = context,
+            apkPath = context.applicationInfo.sourceDir,
+            feature = FEATURE_LOCAL_ALBUM,
+            allowScan = allowScan,
+        ) { bridge ->
             val api = bridge.findClass {
                 searchPackages("com.samsung.android.gallery.database.dal")
                 matcher {
@@ -112,8 +148,13 @@ internal object GalleryDexResolvers {
     }
 
     /** 機能: gallery_album_list */
-    fun resolveAlbumList(context: Context): AlbumListBindings? {
-        val raw = DexFeatureCache.resolve(context, context.applicationInfo.sourceDir, "gallery_album_list") { bridge ->
+    fun resolveAlbumList(context: Context, allowScan: Boolean = true): AlbumListBindings? {
+        val raw = DexFeatureCache.resolve(
+            context = context,
+            apkPath = context.applicationInfo.sourceDir,
+            feature = FEATURE_ALBUM_LIST,
+            allowScan = allowScan,
+        ) { bridge ->
             val nested = bridge.findClass {
                 searchPackages("com.samsung.android.gallery.module.dataset")
                 matcher {
@@ -142,8 +183,13 @@ internal object GalleryDexResolvers {
     }
 
     /** 機能: gallery_secmp_file */
-    fun resolveSecMpFile(context: Context): SecMpFileBindings? {
-        val raw = DexFeatureCache.resolve(context, context.applicationInfo.sourceDir, "gallery_secmp_file") { bridge ->
+    fun resolveSecMpFile(context: Context, allowScan: Boolean = true): SecMpFileBindings? {
+        val raw = DexFeatureCache.resolve(
+            context = context,
+            apkPath = context.applicationInfo.sourceDir,
+            feature = FEATURE_SECMP_FILE,
+            allowScan = allowScan,
+        ) { bridge ->
             val compat = bridge.findClass {
                 searchPackages("com.samsung.android.gallery.database.dal.mp")
                 matcher {
@@ -157,8 +203,13 @@ internal object GalleryDexResolvers {
     }
 
     /** 機能: gallery_album_file_ids */
-    fun resolveAlbumFileIds(context: Context): AlbumFileIdsBindings? {
-        val raw = DexFeatureCache.resolve(context, context.applicationInfo.sourceDir, "gallery_album_file_ids") { bridge ->
+    fun resolveAlbumFileIds(context: Context, allowScan: Boolean = true): AlbumFileIdsBindings? {
+        val raw = DexFeatureCache.resolve(
+            context = context,
+            apkPath = context.applicationInfo.sourceDir,
+            feature = FEATURE_ALBUM_FILE_IDS,
+            allowScan = allowScan,
+        ) { bridge ->
             val preprocess = bridge.findMethod {
                 searchPackages("com.samsung.android.gallery.module.dataset")
                 matcher {
@@ -215,8 +266,13 @@ internal object GalleryDexResolvers {
     }
 
     /** 機能: gallery_ondemand_media */
-    fun resolveOnDemandMedia(context: Context): OnDemandMediaBindings? {
-        val raw = DexFeatureCache.resolve(context, context.applicationInfo.sourceDir, "gallery_ondemand_media") { bridge ->
+    fun resolveOnDemandMedia(context: Context, allowScan: Boolean = true): OnDemandMediaBindings? {
+        val raw = DexFeatureCache.resolve(
+            context = context,
+            apkPath = context.applicationInfo.sourceDir,
+            feature = FEATURE_ONDEMAND_MEDIA,
+            allowScan = allowScan,
+        ) { bridge ->
             val build = bridge.findMethod {
                 searchPackages("com.samsung.android.gallery.module.dataset")
                 matcher {
@@ -266,8 +322,13 @@ internal object GalleryDexResolvers {
     }
 
     /** 機能: gallery_settings */
-    fun resolveSettings(context: Context): SettingsBindings? {
-        val raw = DexFeatureCache.resolve(context, context.applicationInfo.sourceDir, "gallery_settings") { bridge ->
+    fun resolveSettings(context: Context, allowScan: Boolean = true): SettingsBindings? {
+        val raw = DexFeatureCache.resolve(
+            context = context,
+            apkPath = context.applicationInfo.sourceDir,
+            feature = FEATURE_SETTINGS,
+            allowScan = allowScan,
+        ) { bridge ->
             val fragment = bridge.findClass {
                 searchPackages("com.samsung.android.gallery.settings.ui")
                 matcher {

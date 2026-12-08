@@ -1,0 +1,478 @@
+package net.ryuya_dev.galleryonedrive
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Properties
+
+/**
+ * Samsung Gallery プロセス内で動作する軽量 CrashGuard。
+ * DE ストレージ専用サブディレクトリ `galleryonedrive_guard/guard.properties` へ
+ * `FileChannel.lock()` + `fd.sync()` + 原子リネームで状態を永続化する。
+ */
+internal class GalleryCrashGuard(
+    private val guardDir: File,
+) {
+    /** 起動判定結果。 */
+    data class LaunchDecision(
+        val allowed: Boolean,
+        val blocked: Boolean,
+        val crashCount: Int,
+        val resetEpoch: Long,
+        val autoCleared: Boolean = false,
+    )
+
+    /** 永続化される保護状態のスナップショット。 */
+    data class GuardState(
+        val moduleVersion: Int = 0,
+        val hostVersion: Long = 0L,
+        val fingerprint: String = "",
+        val resetEpoch: Long = 0L,
+        val pending: Boolean = false,
+        val pendingStartMs: Long = 0L,
+        val crashCount: Int = 0,
+        val windowStartMs: Long = 0L,
+        val blocked: Boolean = false,
+        val blockedAtMs: Long = 0L,
+        val updatedAtMs: Long = 0L,
+    )
+
+    private val stateFile: File get() = File(guardDir, GUARD_FILE_NAME)
+    private val tempFile: File get() = File(guardDir, "$GUARD_FILE_NAME.tmp")
+    private val lockFile: File get() = File(guardDir, LOCK_FILE_NAME)
+
+    /**
+     * 起動時の保護判定を行い、許可された場合は起動監視状態（pending）を永続化する。
+     * 600 秒以内に 3 回連続で `healthy()` へ到達せず終了した場合に自動抑止へ移行する。
+     */
+    fun beginLaunch(
+        moduleVersion: Int,
+        hostVersion: Long,
+        fingerprint: String,
+        remoteResetEpoch: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): LaunchDecision = withLock {
+        val previous = readStateLocked()
+        val versionChanged = previous.moduleVersion != 0 && (
+            previous.moduleVersion != moduleVersion ||
+                previous.hostVersion != hostVersion ||
+                previous.fingerprint != fingerprint
+            )
+        val epochReset = remoteResetEpoch > previous.resetEpoch
+        val effectiveEpoch = maxOf(previous.resetEpoch, remoteResetEpoch)
+
+        if (versionChanged || epochReset) {
+            val fresh = GuardState(
+                moduleVersion = moduleVersion,
+                hostVersion = hostVersion,
+                fingerprint = fingerprint,
+                resetEpoch = effectiveEpoch,
+                pending = true,
+                pendingStartMs = nowMs,
+                crashCount = 0,
+                windowStartMs = 0L,
+                blocked = false,
+                blockedAtMs = 0L,
+                updatedAtMs = nowMs,
+            )
+            writeStateLocked(fresh)
+            return@withLock LaunchDecision(
+                allowed = true,
+                blocked = false,
+                crashCount = 0,
+                resetEpoch = effectiveEpoch,
+                autoCleared = previous.blocked || previous.crashCount > 0,
+            )
+        }
+
+        if (previous.blocked) {
+            return@withLock LaunchDecision(
+                allowed = false,
+                blocked = true,
+                crashCount = previous.crashCount,
+                resetEpoch = effectiveEpoch,
+            )
+        }
+
+        var nextCrashCount = previous.crashCount
+        var nextWindowStart = previous.windowStartMs
+
+        if (previous.pending) {
+            val withinWindow = previous.crashCount > 0 &&
+                previous.windowStartMs > 0L &&
+                nowMs >= previous.windowStartMs &&
+                (nowMs - previous.windowStartMs) <= CRASH_WINDOW_MS
+            if (withinWindow) {
+                nextCrashCount = previous.crashCount + 1
+            } else {
+                nextCrashCount = 1
+                nextWindowStart = nowMs
+            }
+
+            if (nextCrashCount >= CRASH_THRESHOLD) {
+                val blockedState = GuardState(
+                    moduleVersion = moduleVersion,
+                    hostVersion = hostVersion,
+                    fingerprint = fingerprint,
+                    resetEpoch = effectiveEpoch,
+                    pending = false,
+                    pendingStartMs = 0L,
+                    crashCount = nextCrashCount,
+                    windowStartMs = nextWindowStart,
+                    blocked = true,
+                    blockedAtMs = nowMs,
+                    updatedAtMs = nowMs,
+                )
+                writeStateLocked(blockedState)
+                return@withLock LaunchDecision(
+                    allowed = false,
+                    blocked = true,
+                    crashCount = nextCrashCount,
+                    resetEpoch = effectiveEpoch,
+                )
+            }
+        }
+
+        val armed = GuardState(
+            moduleVersion = moduleVersion,
+            hostVersion = hostVersion,
+            fingerprint = fingerprint,
+            resetEpoch = effectiveEpoch,
+            pending = true,
+            pendingStartMs = nowMs,
+            crashCount = nextCrashCount,
+            windowStartMs = nextWindowStart,
+            blocked = false,
+            blockedAtMs = 0L,
+            updatedAtMs = nowMs,
+        )
+        writeStateLocked(armed)
+        LaunchDecision(
+            allowed = true,
+            blocked = false,
+            crashCount = nextCrashCount,
+            resetEpoch = effectiveEpoch,
+        )
+    }
+
+    /**
+     * 起動後 15 秒間の安定動作を確認した後に呼び出し、pending 状態と連続クラッシュ計数を解除する。
+     */
+    fun healthy(nowMs: Long = System.currentTimeMillis()): GuardState = withLock {
+        val current = readStateLocked()
+        if (current.blocked) return@withLock current
+        val updated = current.copy(
+            pending = false,
+            pendingStartMs = 0L,
+            crashCount = 0,
+            windowStartMs = 0L,
+            updatedAtMs = nowMs,
+        )
+        writeStateLocked(updated)
+        updated
+    }
+
+    /** 現在の永続状態を読み取る（テスト・診断用）。 */
+    fun readState(): GuardState = withLock { readStateLocked() }
+
+    private inline fun <T> withLock(block: () -> T): T {
+        if (!guardDir.exists()) guardDir.mkdirs()
+        return FileChannel.open(
+            lockFile.toPath(),
+            java.nio.file.StandardOpenOption.CREATE,
+            java.nio.file.StandardOpenOption.WRITE,
+        ).use { channel ->
+            channel.lock().use { block() }
+        }
+    }
+
+    private fun readStateLocked(): GuardState {
+        if (!stateFile.isFile) return GuardState()
+        val props = Properties()
+        runCatching {
+            FileInputStream(stateFile).use { props.load(it) }
+        }.onFailure {
+            return GuardState()
+        }
+        val schema = props.getProperty(PROP_SCHEMA)?.toIntOrNull() ?: 0
+        if (schema != SCHEMA_VERSION) return GuardState()
+        return GuardState(
+            moduleVersion = props.getProperty(PROP_MODULE_VERSION)?.toIntOrNull() ?: 0,
+            hostVersion = props.getProperty(PROP_HOST_VERSION)?.toLongOrNull() ?: 0L,
+            fingerprint = props.getProperty(PROP_FINGERPRINT).orEmpty(),
+            resetEpoch = props.getProperty(PROP_RESET_EPOCH)?.toLongOrNull() ?: 0L,
+            pending = props.getProperty(PROP_PENDING)?.toBooleanStrictOrNull() ?: false,
+            pendingStartMs = props.getProperty(PROP_PENDING_START_MS)?.toLongOrNull() ?: 0L,
+            crashCount = props.getProperty(PROP_CRASH_COUNT)?.toIntOrNull() ?: 0,
+            windowStartMs = props.getProperty(PROP_WINDOW_START_MS)?.toLongOrNull() ?: 0L,
+            blocked = props.getProperty(PROP_BLOCKED)?.toBooleanStrictOrNull() ?: false,
+            blockedAtMs = props.getProperty(PROP_BLOCKED_AT_MS)?.toLongOrNull() ?: 0L,
+            updatedAtMs = props.getProperty(PROP_UPDATED_AT_MS)?.toLongOrNull() ?: 0L,
+        )
+    }
+
+    private fun writeStateLocked(state: GuardState) {
+        if (!guardDir.exists()) guardDir.mkdirs()
+        val props = Properties().apply {
+            setProperty(PROP_SCHEMA, SCHEMA_VERSION.toString())
+            setProperty(PROP_MODULE_VERSION, state.moduleVersion.toString())
+            setProperty(PROP_HOST_VERSION, state.hostVersion.toString())
+            setProperty(PROP_FINGERPRINT, state.fingerprint)
+            setProperty(PROP_RESET_EPOCH, state.resetEpoch.toString())
+            setProperty(PROP_PENDING, state.pending.toString())
+            setProperty(PROP_PENDING_START_MS, state.pendingStartMs.toString())
+            setProperty(PROP_CRASH_COUNT, state.crashCount.toString())
+            setProperty(PROP_WINDOW_START_MS, state.windowStartMs.toString())
+            setProperty(PROP_BLOCKED, state.blocked.toString())
+            setProperty(PROP_BLOCKED_AT_MS, state.blockedAtMs.toString())
+            setProperty(PROP_UPDATED_AT_MS, state.updatedAtMs.toString())
+        }
+        FileOutputStream(tempFile).use { output ->
+            props.store(output, "GalleryOneDriveBridge CrashGuard")
+            output.flush()
+            output.fd.sync()
+        }
+        try {
+            Files.move(
+                tempFile.toPath(),
+                stateFile.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: UnsupportedOperationException) {
+            Files.move(
+                tempFile.toPath(),
+                stateFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
+    }
+
+    companion object {
+        const val SCHEMA_VERSION = 1
+        const val HEALTHY_DELAY_MS = 15_000L
+        const val CRASH_WINDOW_MS = 600_000L
+        const val CRASH_THRESHOLD = 3
+        const val GUARD_DIR_NAME = "galleryonedrive_guard"
+        const val GUARD_FILE_NAME = "guard.properties"
+        const val LOCK_FILE_NAME = "guard.lock"
+
+        private const val PROP_SCHEMA = "schemaVersion"
+        private const val PROP_MODULE_VERSION = "moduleVersion"
+        private const val PROP_HOST_VERSION = "hostVersion"
+        private const val PROP_FINGERPRINT = "fingerprint"
+        private const val PROP_RESET_EPOCH = "resetEpoch"
+        private const val PROP_PENDING = "pending"
+        private const val PROP_PENDING_START_MS = "pendingStartMs"
+        private const val PROP_CRASH_COUNT = "crashCount"
+        private const val PROP_WINDOW_START_MS = "windowStartMs"
+        private const val PROP_BLOCKED = "blocked"
+        private const val PROP_BLOCKED_AT_MS = "blockedAtMs"
+        private const val PROP_UPDATED_AT_MS = "updatedAtMs"
+
+        /** ホストの DE ストレージ専用サブディレクトリを用いたインスタンスを生成する。 */
+        fun forContext(context: Context): GalleryCrashGuard {
+            val deContext = context.createDeviceProtectedStorageContext()
+            return GalleryCrashGuard(File(deContext.filesDir, GUARD_DIR_NAME))
+        }
+    }
+}
+
+/**
+ * モジュール側アプリと CloudCatalogProvider 間で CrashGuard の保護状態と `resetEpoch` を管理するストア。
+ * すべての永続書き込みで `commit()` を使用する。
+ */
+internal object GalleryGuardStore {
+    private const val TAG = "OneDriveGalleryBridge"
+    private const val PREFS_NAME = "gallery_crash_guard"
+    private const val GALLERY_PACKAGE = "com.sec.android.gallery3d"
+
+    const val METHOD_GET_EPOCH = "guard_get_epoch"
+    const val METHOD_REPORT = "guard_report"
+    const val KEY_RESET_EPOCH = "guard_reset_epoch"
+    const val KEY_BLOCKED = "guard_blocked"
+    const val KEY_CRASH_COUNT = "guard_crash_count"
+    const val KEY_MODULE_VERSION = "guard_module_version"
+    const val KEY_HOST_VERSION = "guard_host_version"
+    const val KEY_FINGERPRINT = "guard_fingerprint"
+    const val KEY_UPDATED_AT = "guard_updated_at"
+
+    /** 設定アプリ UI 表示用の保護状態スナップショット。 */
+    data class UiStatus(
+        val blocked: Boolean,
+        val crashCount: Int,
+        val resetEpoch: Long,
+        val updatedAtMs: Long,
+    )
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** 現在の手動リセット世代（resetEpoch）を読み取る。 */
+    @Synchronized
+    fun readResetEpoch(context: Context): Long = readResetEpoch(prefs(context))
+
+    internal fun readResetEpoch(store: SharedPreferences): Long =
+        store.getLong(KEY_RESET_EPOCH, 0L)
+
+    /** ホストから報告された保護状態を `commit()` で保存する。 */
+    @Synchronized
+    fun recordReport(context: Context, extras: Bundle) {
+        recordReport(
+            store = prefs(context),
+            blocked = extras.getBoolean(KEY_BLOCKED, false),
+            crashCount = extras.getInt(KEY_CRASH_COUNT, 0),
+            reportEpoch = extras.getLong(KEY_RESET_EPOCH, 0L),
+            moduleVersion = extras.getInt(KEY_MODULE_VERSION, 0),
+            hostVersion = extras.getLong(KEY_HOST_VERSION, 0L),
+            fingerprint = extras.getString(KEY_FINGERPRINT).orEmpty(),
+            updatedAtMs = extras.getLong(KEY_UPDATED_AT, System.currentTimeMillis()),
+        )
+    }
+
+    internal fun recordReport(
+        store: SharedPreferences,
+        blocked: Boolean,
+        crashCount: Int,
+        reportEpoch: Long,
+        moduleVersion: Int,
+        hostVersion: Long,
+        fingerprint: String,
+        updatedAtMs: Long,
+    ): Boolean {
+        val currentEpoch = store.getLong(KEY_RESET_EPOCH, 0L)
+        if (reportEpoch < currentEpoch) {
+            // 手動リセット前の古いプロセスからの遅延報告でリセット結果を上書きしない。
+            return false
+        }
+        return store.edit()
+            .putLong(KEY_RESET_EPOCH, maxOf(currentEpoch, reportEpoch))
+            .putBoolean(KEY_BLOCKED, blocked)
+            .putInt(KEY_CRASH_COUNT, crashCount.coerceAtLeast(0))
+            .putInt(KEY_MODULE_VERSION, moduleVersion)
+            .putLong(KEY_HOST_VERSION, hostVersion)
+            .putString(KEY_FINGERPRINT, fingerprint)
+            .putLong(KEY_UPDATED_AT, updatedAtMs)
+            .commit()
+    }
+
+    /** 設定アプリから手動リセットを実行し、`resetEpoch` を更新して `commit()` で永続化する。 */
+    @Synchronized
+    fun requestManualReset(context: Context, nowMs: Long = System.currentTimeMillis()): Long =
+        requestManualReset(prefs(context), nowMs)
+
+    internal fun requestManualReset(
+        store: SharedPreferences,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long {
+        val nextEpoch = store.getLong(KEY_RESET_EPOCH, 0L) + 1L
+        store.edit()
+            .putLong(KEY_RESET_EPOCH, nextEpoch)
+            .putBoolean(KEY_BLOCKED, false)
+            .putInt(KEY_CRASH_COUNT, 0)
+            .putLong(KEY_UPDATED_AT, nowMs)
+            .commit()
+        return nextEpoch
+    }
+
+    /** UI 表示用に現在の保護状態を取得する。バージョン・Fingerprint 更新時は自動で通常扱いとする。 */
+    @Synchronized
+    fun readUiStatus(context: Context): UiStatus {
+        val hostVersion = runCatching {
+            context.packageManager.getPackageInfo(
+                GALLERY_PACKAGE,
+                PackageManager.PackageInfoFlags.of(0),
+            ).longVersionCode
+        }.getOrDefault(0L)
+        return readUiStatus(
+            store = prefs(context),
+            currentModuleVersion = BuildConfig.VERSION_CODE,
+            currentHostVersion = hostVersion,
+            currentFingerprint = Build.FINGERPRINT,
+        )
+    }
+
+    internal fun readUiStatus(
+        store: SharedPreferences,
+        currentModuleVersion: Int,
+        currentHostVersion: Long,
+        currentFingerprint: String,
+    ): UiStatus {
+        val epoch = store.getLong(KEY_RESET_EPOCH, 0L)
+        val savedModule = store.getInt(KEY_MODULE_VERSION, 0)
+        val savedHost = store.getLong(KEY_HOST_VERSION, 0L)
+        val savedFingerprint = store.getString(KEY_FINGERPRINT, "").orEmpty()
+        val updatedAt = store.getLong(KEY_UPDATED_AT, 0L)
+        val rawBlocked = store.getBoolean(KEY_BLOCKED, false)
+        val rawCount = store.getInt(KEY_CRASH_COUNT, 0)
+
+        val stale = savedModule != 0 && (
+            savedModule != currentModuleVersion ||
+                (currentHostVersion > 0L && savedHost > 0L && savedHost != currentHostVersion) ||
+                (savedFingerprint.isNotEmpty() && savedFingerprint != currentFingerprint)
+            )
+        if (stale) {
+            return UiStatus(blocked = false, crashCount = 0, resetEpoch = epoch, updatedAtMs = updatedAt)
+        }
+        return UiStatus(blocked = rawBlocked, crashCount = rawCount, resetEpoch = epoch, updatedAtMs = updatedAt)
+    }
+
+    /** ホスト側から `acquireUnstableContentProviderClient` 経由で `resetEpoch` を取得する。 */
+    fun fetchRemoteResetEpoch(context: Context): Long {
+        val client = runCatching {
+            context.contentResolver.acquireUnstableContentProviderClient(CloudCatalogProvider.AUTHORITY)
+        }.getOrNull() ?: return 0L
+        return try {
+            val reply = client.call(METHOD_GET_EPOCH, null, null)
+            reply?.getLong(KEY_RESET_EPOCH, 0L) ?: 0L
+        } catch (error: Throwable) {
+            Log.w(TAG, "CrashGuard resetEpoch fetch skipped: ${error.javaClass.simpleName}")
+            0L
+        } finally {
+            runCatching { client.close() }
+        }
+    }
+
+    /** ホスト側から `acquireUnstableContentProviderClient` 経由で保護状態を報告する。 */
+    fun reportRemoteStatus(
+        context: Context,
+        blocked: Boolean,
+        crashCount: Int,
+        resetEpoch: Long,
+        moduleVersion: Int,
+        hostVersion: Long,
+        fingerprint: String,
+    ) {
+        val client = runCatching {
+            context.contentResolver.acquireUnstableContentProviderClient(CloudCatalogProvider.AUTHORITY)
+        }.getOrNull() ?: return
+        try {
+            client.call(
+                METHOD_REPORT,
+                null,
+                Bundle().apply {
+                    putBoolean(KEY_BLOCKED, blocked)
+                    putInt(KEY_CRASH_COUNT, crashCount)
+                    putLong(KEY_RESET_EPOCH, resetEpoch)
+                    putInt(KEY_MODULE_VERSION, moduleVersion)
+                    putLong(KEY_HOST_VERSION, hostVersion)
+                    putString(KEY_FINGERPRINT, fingerprint)
+                    putLong(KEY_UPDATED_AT, System.currentTimeMillis())
+                },
+            )
+        } catch (error: Throwable) {
+            Log.w(TAG, "CrashGuard status report skipped: ${error.javaClass.simpleName}")
+        } finally {
+            runCatching { client.close() }
+        }
+    }
+}

@@ -84,4 +84,10 @@
     <string name="sync_local_error">Select a folder inside DCIM or Pictures on internal storage and allow access.</string>
     <string name="sync_saved">Sync settings saved.</string>
     <string name="sync_failed">Sync could not finish. Check the connection and try again.</string>
+    <string name="bridge_guard_title">Crash protection</string>
+    <string name="bridge_guard_active">Active. Hooks automatically pause if Samsung Gallery crashes repeatedly.</string>
+    <string name="bridge_guard_warning">Active. %1$d recent crash recorded before stability confirmation.</string>
+    <string name="bridge_guard_blocked">Paused after %1$d consecutive crashes. Update or reset to re-enable hooks in Samsung Gallery.</string>
+    <string name="bridge_guard_reset">Reset protection state</string>
+    <string name="bridge_guard_reset_done">Protection state reset. Reopen Samsung Gallery to apply.</string>
 </resources>

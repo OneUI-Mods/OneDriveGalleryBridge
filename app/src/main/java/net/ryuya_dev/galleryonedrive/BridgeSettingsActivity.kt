@@ -27,6 +27,8 @@ class BridgeSettingsActivity : AppCompatActivity() {
     private lateinit var prefs: BridgePreferences
     private lateinit var syncStatus: TextView
     private lateinit var syncNow: MaterialButton
+    private lateinit var guardStatus: TextView
+    private lateinit var guardReset: MaterialButton
     private var statusJob: Job? = null
     private var manualState: WorkInfo.State? = null
     private var periodicState: WorkInfo.State? = null
@@ -124,6 +126,19 @@ class BridgeSettingsActivity : AppCompatActivity() {
             CloudCatalogWorker.reschedule(this)
         }, 4)
         body.addBlock(card(networkCard), 16)
+
+        val guardCard = insetColumn()
+        guardCard.addBlock(text(Material.style.TextAppearance_Material3_TitleMedium, R.string.bridge_guard_title))
+        guardStatus = text(Material.style.TextAppearance_Material3_BodyMedium,
+            R.string.bridge_guard_active, R.color.bridge_muted)
+        guardCard.addBlock(guardStatus, 6)
+        guardReset = button(R.string.bridge_guard_reset, style = Material.attr.materialButtonOutlinedStyle) {
+            GalleryGuardStore.requestManualReset(this)
+            updateGuardStatus(resetNotice = true)
+        }
+        guardCard.addBlock(guardReset, 12)
+        body.addBlock(card(guardCard), 16)
+        updateGuardStatus()
         if (connected) WorkManager.getInstance(this).apply {
             getWorkInfosForUniqueWorkLiveData(CloudCatalogWorker.NOW).observe(this@BridgeSettingsActivity) { infos ->
                 manualState = infos.firstOrNull { !it.state.isFinished }?.state ?: infos.lastOrNull()?.state
@@ -140,6 +155,7 @@ class BridgeSettingsActivity : AppCompatActivity() {
         super.onStart()
         contentResolver.registerContentObserver(CloudCatalogProvider.ITEMS, true, observer)
         updateProgress()
+        updateGuardStatus()
     }
 
     override fun onStop() {
@@ -158,6 +174,16 @@ class BridgeSettingsActivity : AppCompatActivity() {
                 manualState == WorkInfo.State.ENQUEUED || manualState == WorkInfo.State.BLOCKED,
                 manualState == WorkInfo.State.FAILED)
             syncNow.isEnabled = !running
+        }
+    }
+
+    private fun updateGuardStatus(resetNotice: Boolean = false) {
+        val state = GalleryGuardStore.readUiStatus(this)
+        guardStatus.text = when {
+            resetNotice -> getString(R.string.bridge_guard_reset_done)
+            state.blocked -> getString(R.string.bridge_guard_blocked, state.crashCount)
+            state.crashCount > 0 -> getString(R.string.bridge_guard_warning, state.crashCount)
+            else -> getString(R.string.bridge_guard_active)
         }
     }
 

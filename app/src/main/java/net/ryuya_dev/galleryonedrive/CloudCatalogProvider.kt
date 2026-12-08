@@ -15,6 +15,11 @@ class CloudCatalogProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val app = requireNotNull(context)
+        if (method == DexFeatureCache.METHOD_READ_BATCH) {
+            requireGalleryCaller(app)
+            val cacheKeys = extras?.getStringArrayList(DexFeatureCache.KEY_CACHE_KEYS).orEmpty()
+            return DexFeatureCache.readBatchFromStore(app, cacheKeys)
+        }
         if (method == DexFeatureCache.METHOD_READ || method == DexFeatureCache.METHOD_WRITE) {
             requireGalleryCaller(app)
             val cacheKey = extras?.getString(DexFeatureCache.KEY_CACHE_KEY)?.takeIf { it.isNotEmpty() }
@@ -30,6 +35,17 @@ class CloudCatalogProvider : ContentProvider() {
                 }
                 else -> Bundle.EMPTY
             }
+        }
+        if (method == GalleryGuardStore.METHOD_GET_EPOCH) {
+            requireGalleryCaller(app)
+            return Bundle().apply {
+                putLong(GalleryGuardStore.KEY_RESET_EPOCH, GalleryGuardStore.readResetEpoch(app))
+            }
+        }
+        if (method == GalleryGuardStore.METHOD_REPORT) {
+            requireGalleryCaller(app)
+            if (extras != null) GalleryGuardStore.recordReport(app, extras)
+            return Bundle.EMPTY
         }
         if (method != OPEN_SETTINGS) return super.call(method, arg, extras)
         requireGalleryCaller(app)
