@@ -48,9 +48,9 @@ class BridgeSettingsActivity : AppCompatActivity() {
         val connected = account.connected
 
         val accountCard = insetColumn()
-        accountCard.addBlock(text(Material.style.TextAppearance_Material3_TitleLarge, R.string.bridge_account))
+        accountCard.addBlock(text(Material.style.TextAppearance_Material3_TitleLarge, R.string.bridge_account, Material.attr.colorOnPrimaryContainer))
         accountCard.addBlock(text(Material.style.TextAppearance_Material3_BodyMedium,
-            if (connected) R.string.bridge_connected else R.string.bridge_not_connected, R.color.bridge_muted), 5)
+            if (connected) R.string.bridge_connected else R.string.bridge_not_connected, Material.attr.colorOnPrimaryContainer), 5)
         if (!connected) accountCard.addBlock(button(R.string.microsoft_sign_in) {
             openSignIn.launch(Intent(this, MainActivity::class.java))
         }, 10)
@@ -70,12 +70,12 @@ class BridgeSettingsActivity : AppCompatActivity() {
                     }
                 }.show()
         })
-        body.addBlock(card(accountCard, R.color.bridge_banner))
+        body.addBlock(card(accountCard, Material.attr.colorPrimaryContainer))
 
         val scopeCard = insetColumn()
         scopeCard.addBlock(text(Material.style.TextAppearance_Material3_TitleMedium, R.string.bridge_sync_content))
         syncStatus = text(Material.style.TextAppearance_Material3_BodyMedium,
-            if (connected) R.string.stream_waiting else R.string.bridge_not_connected, R.color.bridge_muted)
+            if (connected) R.string.stream_waiting else R.string.bridge_not_connected, Material.attr.colorOnSurfaceVariant)
         scopeCard.addBlock(syncStatus, 6)
         syncNow = button(R.string.bridge_sync_now, R.drawable.bridge_refresh) {
             CloudCatalogWorker.start(this, refreshNow = true)
@@ -119,7 +119,7 @@ class BridgeSettingsActivity : AppCompatActivity() {
                 }.setNegativeButton(android.R.string.cancel, null).show()
         }
         networkCard.addBlock(text(Material.style.TextAppearance_Material3_LabelLarge,
-            R.string.bridge_network, R.color.bridge_muted), 6)
+            R.string.bridge_network, Material.attr.colorOnSurfaceVariant), 6)
         networkCard.addBlock(network, 4)
         networkCard.addBlock(switchRow(R.string.bridge_roaming, prefs.roaming) {
             prefs.roaming = it
@@ -130,7 +130,7 @@ class BridgeSettingsActivity : AppCompatActivity() {
         val guardCard = insetColumn()
         guardCard.addBlock(text(Material.style.TextAppearance_Material3_TitleMedium, R.string.bridge_guard_title))
         guardStatus = text(Material.style.TextAppearance_Material3_BodyMedium,
-            R.string.bridge_guard_active, R.color.bridge_muted)
+            R.string.bridge_guard_active, Material.attr.colorOnSurfaceVariant)
         guardCard.addBlock(guardStatus, 6)
         guardReset = button(R.string.bridge_guard_reset, style = Material.attr.materialButtonOutlinedStyle) {
             GalleryGuardStore.requestManualReset(this)

@@ -1,31 +1,38 @@
 <resources>
     <attr name="bridgeTextButtonStyle" format="reference" />
     <style name="Theme.GalleryBridge" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#2463EB</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">#DCE6FF</item>
+        <item name="colorOnPrimaryContainer">#001A4D</item>
+        <item name="colorSecondary">#535E78</item>
+        <item name="colorOnSecondary">#FFFFFF</item>
+        <item name="colorSecondaryContainer">#D7E2FF</item>
+        <item name="colorOnSecondaryContainer">#101B32</item>
+        <item name="colorTertiary">#3E6378</item>
+        <item name="colorOnTertiary">#FFFFFF</item>
+        <item name="colorTertiaryContainer">#C2E8FF</item>
+        <item name="colorOnTertiaryContainer">#001E2C</item>
+        <item name="colorError">#BA1A1A</item>
+        <item name="colorOnError">#FFFFFF</item>
+        <item name="colorErrorContainer">#FFDAD6</item>
+        <item name="colorOnErrorContainer">#410002</item>
+        <item name="android:colorBackground">#F8F9FC</item>
+        <item name="colorSurface">#F8F9FC</item>
+        <item name="colorOnSurface">#191C22</item>
+        <item name="colorSurfaceVariant">#E1E4EE</item>
+        <item name="colorOnSurfaceVariant">#444752</item>
+        <item name="colorOutline">#747782</item>
+        <item name="colorOutlineVariant">#C4C6D2</item>
+        <item name="colorSurfaceContainerLowest">#FFFFFF</item>
+        <item name="colorSurfaceContainerLow">#F2F4F9</item>
+        <item name="colorSurfaceContainer">#ECEEF5</item>
+        <item name="colorSurfaceContainerHigh">#E6E9F1</item>
+        <item name="colorSurfaceContainerHighest">#E0E3EC</item>
         <item name="bridgeTextButtonStyle">@style/Widget.Material3.Button.TextButton</item>
-        <item name="colorPrimary">@color/bridge_primary</item>
-        <item name="colorOnPrimary">@color/bridge_on_primary</item>
-        <item name="colorPrimaryContainer">@color/bridge_banner</item>
-        <item name="colorOnPrimaryContainer">@color/bridge_on_banner</item>
-        <item name="colorSurface">@color/bridge_surface</item>
-        <item name="colorSurfaceContainer">@color/bridge_card</item>
-        <item name="colorSurfaceContainerLow">@color/bridge_card</item>
-        <item name="colorOnSurface">@color/bridge_on_surface</item>
-        <item name="colorOnSurfaceVariant">@color/bridge_muted</item>
-        <item name="colorOutlineVariant">@color/bridge_outline</item>
-        <item name="android:colorBackground">@color/bridge_surface</item>
-        <item name="android:windowBackground">@color/bridge_surface</item>
-        <item name="android:windowLightStatusBar">@bool/bridge_light_bars</item>
-        <item name="android:windowLightNavigationBar">@bool/bridge_light_bars</item>
+        <item name="android:windowBackground">?attr/colorSurface</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
         <item name="android:fontFamily">sans-serif</item>
     </style>
-    <color name="bridge_primary">#354DA1</color>
-    <color name="bridge_on_primary">#FFFFFF</color>
-    <color name="bridge_banner">#E1E8FF</color>
-    <color name="bridge_on_banner">#162657</color>
-    <color name="bridge_surface">#FAF9FF</color>
-    <color name="bridge_card">#EFEEF8</color>
-    <color name="bridge_on_surface">#191A25</color>
-    <color name="bridge_muted">#4C5164</color>
-    <color name="bridge_outline">#CFD2E2</color>
-    <bool name="bridge_light_bars">true</bool>
 </resources>

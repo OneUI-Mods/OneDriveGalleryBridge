@@ -67,7 +67,7 @@ class MainActivity : AppCompatActivity() {
         val screen = BridgeScreen(this, R.string.bridge_brand)
         screen.toolbar.menu.add(R.string.bridge_settings).apply {
             setIcon(R.drawable.bridge_gear)
-            icon?.setTint(getColor(R.color.bridge_on_surface))
+            icon?.setTint(themeColor(Material.attr.colorOnSurface))
             setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
             setOnMenuItemClickListener {
                 startActivity(Intent(this@MainActivity, BridgeSettingsActivity::class.java))
@@ -98,17 +98,17 @@ class MainActivity : AppCompatActivity() {
         val hero = column().apply { setPadding(dp(20), dp(20), dp(20), dp(20)) }
         val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val emblem = icon(R.drawable.bridge_cloud_gallery).apply {
-            background = pill(R.color.bridge_surface, 16)
+            background = pill(Material.attr.colorSurface, 16)
             setPadding(dp(10), dp(10), dp(10), dp(10))
         }
         top.addView(emblem, dp(48), dp(48))
         top.addView(android.widget.Space(this), LinearLayout.LayoutParams(0, 0, 1f))
         connectivityLabel = text(Material.style.TextAppearance_Material3_LabelLarge,
-            R.string.bridge_not_connected, R.color.bridge_on_surface).apply {
+            R.string.bridge_not_connected, Material.attr.colorOnSurface).apply {
             maxLines = 2
             gravity = Gravity.CENTER
             minHeight = dp(32)
-            background = pill(R.color.bridge_surface, 16)
+            background = pill(Material.attr.colorSurface, 16)
             setPadding(dp(12), dp(6), dp(12), dp(6))
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
@@ -117,9 +117,9 @@ class MainActivity : AppCompatActivity() {
         })
         hero.addBlock(top)
         hero.addBlock(text(Material.style.TextAppearance_Material3_HeadlineSmall,
-            R.string.bridge_library, R.color.bridge_on_banner).apply { isAccessibilityHeading = true }, 16)
+            R.string.bridge_library, Material.attr.colorOnPrimaryContainer).apply { isAccessibilityHeading = true }, 16)
         hero.addBlock(text(Material.style.TextAppearance_Material3_BodyMedium,
-            R.string.bridge_intro, R.color.bridge_on_banner), 6)
+            R.string.bridge_intro, Material.attr.colorOnPrimaryContainer), 6)
         connect = button(R.string.microsoft_sign_in) { signIn() }
         hero.addBlock(connect, 20)
         gallery = button(R.string.bridge_open_gallery, R.drawable.bridge_arrow_open) {
@@ -128,7 +128,7 @@ class MainActivity : AppCompatActivity() {
             runCatching { startActivity(intent) }.onFailure { showState(getString(R.string.bridge_gallery_missing)) }
         }
         hero.addBlock(gallery, 20)
-        return card(hero, R.color.bridge_banner, 28)
+        return card(hero, Material.attr.colorPrimaryContainer, 28)
     }
 
     private fun buildLibrary(): View {
@@ -139,7 +139,7 @@ class MainActivity : AppCompatActivity() {
             column.addView(icon(drawable), dp(24), dp(24))
             val number = text(Material.style.TextAppearance_Material3_HeadlineSmall, R.string.bridge_no_count)
             column.addBlock(number, 8)
-            column.addBlock(text(Material.style.TextAppearance_Material3_BodyMedium, label, R.color.bridge_muted), 2)
+            column.addBlock(text(Material.style.TextAppearance_Material3_BodyMedium, label, Material.attr.colorOnSurfaceVariant), 2)
             val tile = card(column, radius = 20)
             if (largeFont) row.addBlock(tile, if (second) 10 else 0)
             else row.addView(tile, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply {
@@ -156,7 +156,7 @@ class MainActivity : AppCompatActivity() {
         val content = column().apply { setPadding(dp(20), dp(16), dp(20), dp(16)) }
         content.addBlock(text(Material.style.TextAppearance_Material3_TitleMedium, R.string.bridge_sync_status).apply { isAccessibilityHeading = true }
             .apply { isAccessibilityHeading = true })
-        status = text(Material.style.TextAppearance_Material3_BodyMedium, R.string.stream_waiting, R.color.bridge_muted).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        status = text(Material.style.TextAppearance_Material3_BodyMedium, R.string.stream_waiting, Material.attr.colorOnSurfaceVariant).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             .apply {
                 setLineSpacing(dp(2).toFloat(), 1f)
                 accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE

@@ -13,12 +13,15 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import androidx.annotation.AttrRes
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.R as Material
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
@@ -29,10 +32,10 @@ import kotlin.math.roundToInt
 internal class BridgeScreen(private val activity: AppCompatActivity, title: Int, back: Boolean = false) {
     val toolbar = MaterialToolbar(activity).apply {
         setTitle(title)
-        setTitleTextColor(activity.getColor(R.color.bridge_on_surface))
+        setTitleTextColor(activity.themeColor(Material.attr.colorOnSurface))
         if (back) {
             setNavigationIcon(R.drawable.bridge_arrow_back)
-            navigationIcon?.setTint(activity.getColor(R.color.bridge_on_surface))
+            navigationIcon?.setTint(activity.themeColor(Material.attr.colorOnSurface))
             setNavigationContentDescription(R.string.bridge_back)
             setNavigationOnClickListener { activity.finish() }
         }
@@ -40,7 +43,7 @@ internal class BridgeScreen(private val activity: AppCompatActivity, title: Int,
     val body = activity.column()
 
     init {
-        val root = activity.column().apply { setBackgroundColor(activity.getColor(R.color.bridge_surface)) }
+        val root = activity.column().apply { setBackgroundColor(activity.themeColor(Material.attr.colorSurface)) }
         root.addView(toolbar, MATCH_PARENT, activity.dp(56))
         val content = FrameLayout(activity)
         content.addView(body, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
@@ -70,6 +73,8 @@ internal class BridgeScreen(private val activity: AppCompatActivity, title: Int,
     }
 }
 
+internal fun Context.themeColor(@AttrRes attr: Int) = MaterialColors.getColor(this, attr, "GalleryBridge")
+
 internal fun Context.dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 
 internal fun Context.column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -78,34 +83,34 @@ internal fun LinearLayout.addBlock(view: View, top: Int = 0) {
     addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(top) })
 }
 
-internal fun Context.text(style: Int, value: Int? = null, color: Int = R.color.bridge_on_surface) =
+internal fun Context.text(style: Int, value: Int? = null, @AttrRes colorAttr: Int = Material.attr.colorOnSurface) =
     MaterialTextView(this).apply {
         setTextAppearance(style)
-        setTextColor(getColor(color))
+        setTextColor(themeColor(colorAttr))
         if (value != null) setText(value)
     }
 
-internal fun Context.card(child: View, color: Int = R.color.bridge_card, radius: Int = 26) =
+internal fun Context.card(child: View, @AttrRes colorAttr: Int = Material.attr.colorSurfaceContainer, radius: Int = 26) =
     MaterialCardView(this).apply {
-        setCardBackgroundColor(getColor(color))
+        setCardBackgroundColor(themeColor(colorAttr))
         this.radius = dp(radius).toFloat()
         cardElevation = 0f
         strokeWidth = 0
         addView(child, MATCH_PARENT, WRAP_CONTENT)
     }
 
-internal fun Context.icon(drawable: Int, color: Int = R.color.bridge_primary) = ImageView(this).apply {
+internal fun Context.icon(drawable: Int, @AttrRes colorAttr: Int = androidx.appcompat.R.attr.colorPrimary) = ImageView(this).apply {
     setImageResource(drawable)
-    imageTintList = ColorStateList.valueOf(getColor(color))
+    imageTintList = ColorStateList.valueOf(themeColor(colorAttr))
     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
 }
 
-internal fun Context.pill(color: Int, radius: Int) = GradientDrawable().apply {
-    setColor(getColor(color))
+internal fun Context.pill(@AttrRes colorAttr: Int, radius: Int) = GradientDrawable().apply {
+    setColor(themeColor(colorAttr))
     cornerRadius = dp(radius).toFloat()
 }
 
-internal fun Context.button(label: Int, icon: Int? = null, style: Int = com.google.android.material.R.attr.materialButtonStyle,
+internal fun Context.button(label: Int, icon: Int? = null, style: Int = Material.attr.materialButtonStyle,
     action: () -> Unit) = MaterialButton(this, null, style).apply {
     setText(label)
     if (icon != null) {
@@ -144,9 +149,9 @@ internal fun Context.catalogStatus(snapshot: CatalogProgress, running: Boolean, 
 
 internal fun AppCompatActivity.editClientId(initial: String, saved: (String) -> Unit) {
     val container = column().apply { setPadding(dp(24), dp(4), dp(24), 0) }
-    container.addBlock(text(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium,
-        R.string.bridge_client_instructions, R.color.bridge_muted))
-    val field = TextInputLayout(this, null, com.google.android.material.R.attr.textInputOutlinedStyle).apply {
+    container.addBlock(text(Material.style.TextAppearance_Material3_BodyMedium,
+        R.string.bridge_client_instructions, Material.attr.colorOnSurfaceVariant))
+    val field = TextInputLayout(this, null, Material.attr.textInputOutlinedStyle).apply {
         hint = getString(R.string.microsoft_client_id)
     }
     val input = TextInputEditText(field.context).apply {
