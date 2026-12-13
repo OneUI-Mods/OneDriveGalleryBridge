@@ -8,8 +8,8 @@ android {
         applicationId = "net.ryuya_dev.galleryonedrive"
         minSdk = 37
         targetSdk = 37
-        versionCode = 36
-        versionName = "0.3.10"
+        versionCode = 37
+        versionName = "0.3.11"
         manifestPlaceholders["appAuthRedirectScheme"] = "dev.ryuya.galleryonedrive"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {

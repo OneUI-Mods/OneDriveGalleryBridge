@@ -78,6 +78,8 @@ class MainActivity : AppCompatActivity() {
         screen.body.addBlock(buildLibrary(), 16)
         scanCard = buildScanCard()
         screen.body.addBlock(scanCard, 16)
+        layoutInflater.inflate(R.layout.material_you, screen.body, true)
+        bindMaterialYou(screen.body)
         screen.body.addBlock(LicenseDocuments.button(this), 12)
         WorkManager.getInstance(this).apply {
             getWorkInfosForUniqueWorkLiveData(CloudCatalogWorker.NOW).observe(this@MainActivity) { infos ->
