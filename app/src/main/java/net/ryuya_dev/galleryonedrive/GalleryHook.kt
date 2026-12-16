@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import java.text.Normalizer
 import java.util.Locale
@@ -70,8 +71,14 @@ class GalleryHook : XposedModule() {
 
         val guard = GalleryCrashGuard.forContext(app)
         val remoteResetEpoch = GalleryGuardStore.fetchRemoteResetEpoch(app)
+        val currentPid = Process.myPid()
+        val exits = GalleryCrashGuard.collectExitRecords(app)
         val decision = runCatching {
-            guard.beginLaunch(moduleVersion, hostVersion, fingerprint, remoteResetEpoch)
+            guard.beginLaunch(
+                moduleVersion, hostVersion, fingerprint, remoteResetEpoch,
+                currentPid = currentPid,
+                exits = exits,
+            )
         }.getOrElse { error ->
             Log.w(TAG, "CrashGuard storage unavailable, continuing safely", error)
             GalleryCrashGuard.LaunchDecision(
@@ -103,7 +110,7 @@ class GalleryHook : XposedModule() {
         Handler(Looper.getMainLooper()).postDelayed({
             worker.execute {
                 runCatching {
-                    val state = guard.healthy()
+                    val state = guard.healthy(currentPid = currentPid)
                     GalleryGuardStore.reportRemoteStatus(
                         context = app,
                         blocked = state.blocked,

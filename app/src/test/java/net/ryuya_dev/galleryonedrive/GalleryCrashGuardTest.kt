@@ -1,6 +1,9 @@
 package net.ryuya_dev.galleryonedrive
 
+import android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+import android.app.ApplicationExitInfo
 import android.content.SharedPreferences
+import net.ryuya_dev.galleryonedrive.GalleryCrashGuard.ExitRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -13,6 +16,208 @@ import java.io.File
 class GalleryCrashGuardTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    private fun GalleryCrashGuard.launch(pid: Int, nowMs: Long, vararg exits: ExitRecord) =
+        beginLaunch(38, 100L, "fp-1", 0L, nowMs, currentPid = pid, exits = exits.toList())
+
+    @Test
+    fun repeatedBenignExitsBeforeHealthyNeverCountOrBlock() {
+        val guard = GalleryCrashGuard(tempFolder.newFolder())
+        val reasons = listOf(
+            ApplicationExitInfo.REASON_OTHER,
+            ApplicationExitInfo.REASON_FREEZER,
+            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
+            ApplicationExitInfo.REASON_USER_REQUESTED,
+            ApplicationExitInfo.REASON_ANR,
+            ApplicationExitInfo.REASON_EXIT_SELF,
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            ApplicationExitInfo.REASON_USER_STOPPED,
+            ApplicationExitInfo.REASON_DEPENDENCY_DIED,
+            ApplicationExitInfo.REASON_PERMISSION_CHANGE,
+            ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE,
+            ApplicationExitInfo.REASON_PACKAGE_UPDATED,
+        )
+        var pid = 100
+        var nowMs = 1_000L
+        guard.launch(pid, nowMs)
+        for (reason in reasons) {
+            repeat(3) {
+                val exit = ExitRecord(pid, reason, IMPORTANCE_FOREGROUND_SERVICE + 1, nowMs + 500L)
+                pid++
+                nowMs += 1_000L
+                val decision = guard.launch(pid, nowMs, exit)
+                assertEquals("reason=$reason", 0, decision.crashCount)
+                assertTrue(decision.allowed)
+                assertFalse(decision.blocked)
+                assertTrue(guard.readState().pending)
+            }
+        }
+    }
+
+    @Test
+    fun countsEachCrashReasonAfterHealthyAndBlocksOnThirdCrash() {
+        val reasons = listOf(
+            ApplicationExitInfo.REASON_CRASH,
+            ApplicationExitInfo.REASON_CRASH_NATIVE,
+            ApplicationExitInfo.REASON_ANR,
+        )
+        for (firstReason in reasons) {
+            val guard = GalleryCrashGuard(tempFolder.newFolder())
+            guard.launch(101, 1_000L)
+            guard.healthy(nowMs = 16_000L, currentPid = 101)
+
+            val first = ExitRecord(101, firstReason, IMPORTANCE_FOREGROUND_SERVICE, 17_000L)
+            val second = ExitRecord(102, ApplicationExitInfo.REASON_CRASH_NATIVE, 400, 19_000L)
+            val third = ExitRecord(103, ApplicationExitInfo.REASON_ANR, 100, 21_000L)
+            assertEquals(1, guard.launch(102, 18_000L, first).crashCount)
+            assertEquals(2, guard.launch(103, 20_000L, second, first).crashCount)
+            val decision = guard.launch(104, 22_000L, first, third, second)
+            assertFalse(decision.allowed)
+            assertTrue(decision.blocked)
+            assertEquals(3, decision.crashCount)
+            val blocked = guard.readState()
+            assertTrue(blocked.blocked)
+            assertEquals(104, blocked.lastPid)
+            assertEquals(third.timestampMs, blocked.lastExitTimestamp)
+            assertEquals(first.timestampMs, blocked.windowStartMs)
+        }
+    }
+
+    @Test
+    fun healthyPreservesPidAndIgnoresReplayedExitsEvenWhenPidIsReused() {
+        val guard = GalleryCrashGuard(tempFolder.newFolder())
+        val crash = ExitRecord(101, ApplicationExitInfo.REASON_CRASH, 100, 2_000L)
+        guard.launch(101, 1_000L)
+        assertEquals(1, guard.launch(102, 3_000L, crash).crashCount)
+        val healthy = guard.healthy(nowMs = 18_000L, currentPid = 102)
+        assertEquals(102, healthy.lastPid)
+        assertEquals(crash.timestampMs, healthy.lastExitTimestamp)
+        assertEquals(0, healthy.crashCount)
+        assertEquals(0L, healthy.windowStartMs)
+
+        guard.launch(101, 20_000L, crash)
+        guard.healthy(nowMs = 35_000L, currentPid = 101)
+        val replay = guard.launch(103, 36_000L, crash, crash.copy(timestampMs = 1_500L))
+        assertEquals(0, replay.crashCount)
+        assertEquals(crash.timestampMs, guard.readState().lastExitTimestamp)
+    }
+
+    @Test
+    fun pendingWithoutMatchingExitStillBlocksOnThirdFailure() {
+        val guard = GalleryCrashGuard(tempFolder.newFolder())
+        guard.launch(101, 1_000L)
+        val unrelated = ExitRecord(999, ApplicationExitInfo.REASON_OTHER, 400, 2_500L)
+        assertEquals(1, guard.launch(102, 2_000L).crashCount)
+        assertEquals(2_000L, guard.readState().windowStartMs)
+        assertEquals(2, guard.launch(103, 3_000L, unrelated).crashCount)
+        val decision = guard.launch(104, 4_000L)
+        assertTrue(decision.blocked)
+        assertEquals(3, decision.crashCount)
+    }
+
+    @Test
+    fun samePidAndDelayedHealthyCannotCountOrClearAnotherLaunch() {
+        val guard = GalleryCrashGuard(tempFolder.newFolder())
+        guard.launch(101, 1_000L)
+        val crash = ExitRecord(101, ApplicationExitInfo.REASON_CRASH, 100, 2_000L)
+        assertEquals(0, guard.launch(101, 3_000L, crash).crashCount)
+        assertEquals(1, guard.launch(102, 5_000L, crash.copy(timestampMs = 4_000L)).crashCount)
+        val current = guard.readState()
+        assertEquals(current, guard.healthy(nowMs = 16_000L, currentPid = 101))
+        assertEquals(current, guard.readState())
+    }
+
+    @Test
+    fun unknownReasonCountsOnlyBeforeHealthy() {
+        val guard = GalleryCrashGuard(tempFolder.newFolder())
+        val unknown = ExitRecord(101, ApplicationExitInfo.REASON_UNKNOWN, 100, 2_000L)
+        guard.launch(101, 1_000L)
+        assertEquals(1, guard.launch(102, 3_000L, unknown).crashCount)
+        assertEquals(2_000L, guard.readState().windowStartMs)
+        guard.healthy(nowMs = 18_000L, currentPid = 102)
+        val next = guard.launch(103, 20_000L, unknown.copy(pid = 102, timestampMs = 19_000L))
+        assertEquals(0, next.crashCount)
+    }
+
+    @Test
+    fun newestMatchingExitPreservesCountUntilWindowExpires() {
+        val guard = GalleryCrashGuard(tempFolder.newFolder())
+        guard.launch(101, 1_000L)
+        val crash = ExitRecord(101, ApplicationExitInfo.REASON_CRASH, 100, 2_000L)
+        guard.launch(102, 3_000L, crash)
+        val older = crash.copy(pid = 102, timestampMs = 4_000L)
+        val benign = ExitRecord(102, ApplicationExitInfo.REASON_OTHER, 400, 5_000L)
+        val unrelated = crash.copy(pid = 999, timestampMs = 6_000L)
+        val end = crash.timestampMs + GalleryCrashGuard.CRASH_WINDOW_MS
+        assertEquals(1, guard.launch(103, end, older, benign, unrelated).crashCount)
+        assertEquals(unrelated.timestampMs, guard.readState().lastExitTimestamp)
+        assertEquals(crash.timestampMs, guard.readState().windowStartMs)
+        val expired = guard.launch(104, end + 1L, benign.copy(pid = 103, timestampMs = end))
+        assertEquals(0, expired.crashCount)
+        assertEquals(0L, guard.readState().windowStartMs)
+    }
+
+    @Test
+    fun crashWindowUsesExitTimeEvenWhenRelaunchIsDelayed() {
+        val guard = GalleryCrashGuard(tempFolder.newFolder())
+        guard.launch(101, 1_000L)
+        val crash = ExitRecord(101, ApplicationExitInfo.REASON_CRASH, 100, 2_000L)
+        guard.launch(102, 3_000L, crash)
+        val end = crash.timestampMs + GalleryCrashGuard.CRASH_WINDOW_MS
+        val delayed = guard.launch(103, end + 1_000L, crash.copy(pid = 102, timestampMs = end))
+        assertEquals(2, delayed.crashCount)
+        assertEquals(crash.timestampMs, guard.readState().windowStartMs)
+    }
+
+    @Test
+    fun versionChangeAndManualResetSkipPriorHistory() {
+        val guard = GalleryCrashGuard(tempFolder.newFolder())
+        val old = ExitRecord(101, ApplicationExitInfo.REASON_CRASH, 100, 2_000L)
+        guard.beginLaunch(37, 100L, "fp-1", 0L, 1_000L, currentPid = 101)
+        val updated = guard.launch(102, 3_000L, old)
+        assertEquals(0, updated.crashCount)
+        assertEquals(old.timestampMs, guard.readState().lastExitTimestamp)
+        val newer = old.copy(pid = 102, timestampMs = 4_000L)
+        guard.beginLaunch(38, 100L, "fp-1", 1L, 5_000L, 103, listOf(newer, old))
+        assertEquals(newer.timestampMs, guard.readState().lastExitTimestamp)
+        guard.beginLaunch(38, 100L, "fp-1", 2L, 6_000L, 104, listOf(old))
+        val reset = guard.readState()
+        assertEquals(newer.timestampMs, reset.lastExitTimestamp)
+        assertEquals(104, reset.lastPid)
+        assertEquals(0, reset.crashCount)
+        assertTrue(reset.pending)
+    }
+
+    @Test
+    fun readsLegacySchemaWithoutLosingBlockOrResetEpoch() {
+        val dir = tempFolder.newFolder()
+        File(dir, GalleryCrashGuard.GUARD_FILE_NAME).writeText(
+            """
+            schemaVersion=1
+            moduleVersion=37
+            hostVersion=100
+            fingerprint=fp-1
+            resetEpoch=7
+            crashCount=3
+            windowStartMs=1000
+            blocked=true
+            blockedAtMs=3000
+            """.trimIndent(),
+        )
+        val guard = GalleryCrashGuard(dir)
+        val legacy = guard.readState()
+        assertEquals(0, legacy.lastPid)
+        assertEquals(0L, legacy.lastExitTimestamp)
+        assertEquals(7L, legacy.resetEpoch)
+        assertEquals(3, legacy.crashCount)
+        assertTrue(legacy.blocked)
+        assertTrue(guard.beginLaunch(37, 100L, "fp-1", 0L, 4_000L, currentPid = 101).blocked)
+        assertEquals(legacy, guard.readState())
+        val updated = guard.launch(102, 5_000L)
+        assertTrue(updated.autoCleared)
+        assertEquals(7L, updated.resetEpoch)
+        assertEquals(102, guard.readState().lastPid)
+    }
 
     @Test
     fun blocksAfterThreeConsecutiveCrashesWithinWindow() {

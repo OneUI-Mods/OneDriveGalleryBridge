@@ -1,5 +1,7 @@
 package net.ryuya_dev.galleryonedrive
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -22,6 +24,14 @@ import java.util.Properties
 internal class GalleryCrashGuard(
     private val guardDir: File,
 ) {
+    /** ApplicationExitInfo のテスト可能な軽量表現。 */
+    data class ExitRecord(
+        val pid: Int,
+        val reason: Int,
+        val importance: Int,
+        val timestampMs: Long,
+    )
+
     /** 起動判定結果。 */
     data class LaunchDecision(
         val allowed: Boolean,
@@ -44,6 +54,8 @@ internal class GalleryCrashGuard(
         val blocked: Boolean = false,
         val blockedAtMs: Long = 0L,
         val updatedAtMs: Long = 0L,
+        val lastPid: Int = 0,
+        val lastExitTimestamp: Long = 0L,
     )
 
     private val stateFile: File get() = File(guardDir, GUARD_FILE_NAME)
@@ -52,7 +64,7 @@ internal class GalleryCrashGuard(
 
     /**
      * 起動時の保護判定を行い、許可された場合は起動監視状態（pending）を永続化する。
-     * 600 秒以内に 3 回連続で `healthy()` へ到達せず終了した場合に自動抑止へ移行する。
+     * 前回の終了理由を確認し、600 秒以内に 3 回のクラッシュを計上した場合に自動抑止へ移行する。
      */
     fun beginLaunch(
         moduleVersion: Int,
@@ -60,6 +72,8 @@ internal class GalleryCrashGuard(
         fingerprint: String,
         remoteResetEpoch: Long,
         nowMs: Long = System.currentTimeMillis(),
+        currentPid: Int = 0,
+        exits: List<ExitRecord> = emptyList(),
     ): LaunchDecision = withLock {
         val previous = readStateLocked()
         val versionChanged = previous.moduleVersion != 0 && (
@@ -83,6 +97,11 @@ internal class GalleryCrashGuard(
                 blocked = false,
                 blockedAtMs = 0L,
                 updatedAtMs = nowMs,
+                lastPid = currentPid,
+                lastExitTimestamp = maxOf(
+                    if (epochReset) previous.lastExitTimestamp else 0L,
+                    maxExitTimestamp(exits, nowMs),
+                ),
             )
             writeStateLocked(fresh)
             return@withLock LaunchDecision(
@@ -103,62 +122,63 @@ internal class GalleryCrashGuard(
             )
         }
 
+        val newerExits = exits.filter { it.timestampMs > previous.lastExitTimestamp }
+        val maxNewExitTs = maxOf(previous.lastExitTimestamp, newerExits.maxOfOrNull { it.timestampMs } ?: 0L)
+        val sameProcess = previous.lastPid > 0 && previous.lastPid == currentPid
+        val prevExit = if (previous.lastPid > 0 && !sameProcess) {
+            newerExits.filter { it.pid == previous.lastPid }.maxByOrNull { it.timestampMs }
+        } else {
+            null
+        }
+
+        // 終了履歴がない場合や理由が不明な場合は、安定確認前に限り従来どおり計上する。
+        val shouldCountCrash = when {
+            sameProcess -> false
+            prevExit == null -> previous.pending
+            isCrashExit(prevExit) -> true
+            else -> previous.pending && !isBenignExit(prevExit)
+        }
         var nextCrashCount = previous.crashCount
         var nextWindowStart = previous.windowStartMs
-
-        if (previous.pending) {
+        if (shouldCountCrash) {
+            val crashTimeMs = prevExit?.let { validTimestamp(it.timestampMs, nowMs) } ?: nowMs
             val withinWindow = previous.crashCount > 0 &&
                 previous.windowStartMs > 0L &&
-                nowMs >= previous.windowStartMs &&
-                (nowMs - previous.windowStartMs) <= CRASH_WINDOW_MS
+                crashTimeMs >= previous.windowStartMs &&
+                (crashTimeMs - previous.windowStartMs) <= CRASH_WINDOW_MS
             if (withinWindow) {
                 nextCrashCount = previous.crashCount + 1
             } else {
                 nextCrashCount = 1
-                nextWindowStart = nowMs
+                nextWindowStart = crashTimeMs
             }
-
-            if (nextCrashCount >= CRASH_THRESHOLD) {
-                val blockedState = GuardState(
-                    moduleVersion = moduleVersion,
-                    hostVersion = hostVersion,
-                    fingerprint = fingerprint,
-                    resetEpoch = effectiveEpoch,
-                    pending = false,
-                    pendingStartMs = 0L,
-                    crashCount = nextCrashCount,
-                    windowStartMs = nextWindowStart,
-                    blocked = true,
-                    blockedAtMs = nowMs,
-                    updatedAtMs = nowMs,
-                )
-                writeStateLocked(blockedState)
-                return@withLock LaunchDecision(
-                    allowed = false,
-                    blocked = true,
-                    crashCount = nextCrashCount,
-                    resetEpoch = effectiveEpoch,
-                )
-            }
+        } else if (previous.crashCount > 0 &&
+            (nowMs < previous.windowStartMs || nowMs - previous.windowStartMs > CRASH_WINDOW_MS)
+        ) {
+            nextCrashCount = 0
+            nextWindowStart = 0L
         }
 
-        val armed = GuardState(
+        val blocked = shouldCountCrash && nextCrashCount >= CRASH_THRESHOLD
+        val nextState = GuardState(
             moduleVersion = moduleVersion,
             hostVersion = hostVersion,
             fingerprint = fingerprint,
             resetEpoch = effectiveEpoch,
-            pending = true,
-            pendingStartMs = nowMs,
+            pending = !blocked,
+            pendingStartMs = if (blocked) 0L else nowMs,
             crashCount = nextCrashCount,
             windowStartMs = nextWindowStart,
-            blocked = false,
-            blockedAtMs = 0L,
+            blocked = blocked,
+            blockedAtMs = if (blocked) nowMs else 0L,
             updatedAtMs = nowMs,
+            lastPid = currentPid,
+            lastExitTimestamp = maxNewExitTs,
         )
-        writeStateLocked(armed)
+        writeStateLocked(nextState)
         LaunchDecision(
-            allowed = true,
-            blocked = false,
+            allowed = !blocked,
+            blocked = blocked,
             crashCount = nextCrashCount,
             resetEpoch = effectiveEpoch,
         )
@@ -167,9 +187,13 @@ internal class GalleryCrashGuard(
     /**
      * 起動後 15 秒間の安定動作を確認した後に呼び出し、pending 状態と連続クラッシュ計数を解除する。
      */
-    fun healthy(nowMs: Long = System.currentTimeMillis()): GuardState = withLock {
+    fun healthy(
+        nowMs: Long = System.currentTimeMillis(),
+        currentPid: Int = 0,
+    ): GuardState = withLock {
         val current = readStateLocked()
         if (current.blocked) return@withLock current
+        if (currentPid > 0 && current.lastPid > 0 && current.lastPid != currentPid) return@withLock current
         val updated = current.copy(
             pending = false,
             pendingStartMs = 0L,
@@ -217,6 +241,8 @@ internal class GalleryCrashGuard(
             blocked = props.getProperty(PROP_BLOCKED)?.toBooleanStrictOrNull() ?: false,
             blockedAtMs = props.getProperty(PROP_BLOCKED_AT_MS)?.toLongOrNull() ?: 0L,
             updatedAtMs = props.getProperty(PROP_UPDATED_AT_MS)?.toLongOrNull() ?: 0L,
+            lastPid = props.getProperty(PROP_LAST_PID)?.toIntOrNull() ?: 0,
+            lastExitTimestamp = props.getProperty(PROP_LAST_EXIT_TIMESTAMP)?.toLongOrNull() ?: 0L,
         )
     }
 
@@ -235,6 +261,8 @@ internal class GalleryCrashGuard(
             setProperty(PROP_BLOCKED, state.blocked.toString())
             setProperty(PROP_BLOCKED_AT_MS, state.blockedAtMs.toString())
             setProperty(PROP_UPDATED_AT_MS, state.updatedAtMs.toString())
+            setProperty(PROP_LAST_PID, state.lastPid.toString())
+            setProperty(PROP_LAST_EXIT_TIMESTAMP, state.lastExitTimestamp.toString())
         }
         FileOutputStream(tempFile).use { output ->
             props.store(output, "GalleryOneDriveBridge CrashGuard")
@@ -278,6 +306,46 @@ internal class GalleryCrashGuard(
         private const val PROP_BLOCKED = "blocked"
         private const val PROP_BLOCKED_AT_MS = "blockedAtMs"
         private const val PROP_UPDATED_AT_MS = "updatedAtMs"
+        private const val PROP_LAST_PID = "lastPid"
+        private const val PROP_LAST_EXIT_TIMESTAMP = "lastExitTimestamp"
+
+        /** ホストの終了履歴を取得する。取得できない場合は履歴なしとして扱う。 */
+        fun collectExitRecords(context: Context): List<ExitRecord> = runCatching {
+            val manager = context.getSystemService(ActivityManager::class.java) ?: return emptyList()
+            manager.getHistoricalProcessExitReasons(context.packageName, 0, 16).map { info ->
+                ExitRecord(info.pid, info.reason, info.importance, info.timestamp)
+            }
+        }.getOrDefault(emptyList())
+
+        fun isCrashExit(record: ExitRecord): Boolean = when (record.reason) {
+            ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE -> true
+            ApplicationExitInfo.REASON_ANR ->
+                record.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+            else -> false
+        }
+
+        fun isBenignExit(record: ExitRecord): Boolean = when (record.reason) {
+            ApplicationExitInfo.REASON_EXIT_SELF,
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            ApplicationExitInfo.REASON_USER_REQUESTED,
+            ApplicationExitInfo.REASON_USER_STOPPED,
+            ApplicationExitInfo.REASON_DEPENDENCY_DIED,
+            ApplicationExitInfo.REASON_PERMISSION_CHANGE,
+            ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE,
+            ApplicationExitInfo.REASON_PACKAGE_UPDATED,
+            ApplicationExitInfo.REASON_OTHER,
+            ApplicationExitInfo.REASON_FREEZER,
+            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> true
+            ApplicationExitInfo.REASON_ANR ->
+                record.importance > ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+            else -> false
+        }
+
+        private fun validTimestamp(timestampMs: Long, nowMs: Long): Long =
+            if (timestampMs in 1L..nowMs) timestampMs else nowMs
+
+        private fun maxExitTimestamp(exits: List<ExitRecord>, nowMs: Long): Long =
+            exits.maxOfOrNull { validTimestamp(it.timestampMs, nowMs) } ?: 0L
 
         /** ホストの DE ストレージ専用サブディレクトリを用いたインスタンスを生成する。 */
         fun forContext(context: Context): GalleryCrashGuard {
