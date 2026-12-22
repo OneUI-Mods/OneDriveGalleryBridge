@@ -1,4 +1,4 @@
-plugins { id("com.android.application") version "9.5.1" }
+plugins { id("com.android.application") }
 
 android {
     namespace = "net.ryuya_dev.galleryonedrive"
@@ -67,6 +67,7 @@ android {
 
 dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
+    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.1.0")
     implementation("org.luckypray:dexkit:2.3.0")
     implementation("com.google.android.material:material:1.14.0")
     implementation("androidx.work:work-runtime:2.11.2")

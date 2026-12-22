@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import dev.ryuya.xposedkit.CrashGuardPolicy
+import dev.ryuya.xposedkit.CrashGuardState
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -140,18 +142,31 @@ internal class GalleryCrashGuard(
         }
         var nextCrashCount = previous.crashCount
         var nextWindowStart = previous.windowStartMs
+        var blocked = false
         if (shouldCountCrash) {
             val crashTimeMs = prevExit?.let { validTimestamp(it.timestampMs, nowMs) } ?: nowMs
-            val withinWindow = previous.crashCount > 0 &&
-                previous.windowStartMs > 0L &&
-                crashTimeMs >= previous.windowStartMs &&
-                (crashTimeMs - previous.windowStartMs) <= CRASH_WINDOW_MS
-            if (withinWindow) {
-                nextCrashCount = previous.crashCount + 1
-            } else {
-                nextCrashCount = 1
-                nextWindowStart = crashTimeMs
-            }
+            val signature = scopeSignature(hostVersion, fingerprint)
+            val (_, next) = CrashGuardPolicy.evaluateBegin(
+                CrashGuardState(
+                    moduleVersion = moduleVersion,
+                    scopeSignature = signature,
+                    strikes = if (previous.windowStartMs > 0L) previous.crashCount else 0,
+                    disabled = previous.blocked,
+                    resetEpoch = previous.resetEpoch,
+                    lastAttemptAtMs = previous.windowStartMs,
+                    windowStartAtMs = previous.windowStartMs,
+                ),
+                moduleVersion = moduleVersion,
+                scopeSignature = signature,
+                resetEpoch = previous.resetEpoch,
+                nowMs = crashTimeMs,
+                maxStrikes = CRASH_THRESHOLD,
+                strikeWindowMs = CRASH_WINDOW_MS,
+            )
+            nextCrashCount = next.strikes
+            nextWindowStart = next.windowStartAtMs
+            // 前回のクラッシュを計上するため、上限に達した今回の起動から抑止する。
+            blocked = next.disabled
         } else if (previous.crashCount > 0 &&
             (nowMs < previous.windowStartMs || nowMs - previous.windowStartMs > CRASH_WINDOW_MS)
         ) {
@@ -159,7 +174,6 @@ internal class GalleryCrashGuard(
             nextWindowStart = 0L
         }
 
-        val blocked = shouldCountCrash && nextCrashCount >= CRASH_THRESHOLD
         val nextState = GuardState(
             moduleVersion = moduleVersion,
             hostVersion = hostVersion,
@@ -194,11 +208,16 @@ internal class GalleryCrashGuard(
         val current = readStateLocked()
         if (current.blocked) return@withLock current
         if (currentPid > 0 && current.lastPid > 0 && current.lastPid != currentPid) return@withLock current
+        val clean = CrashGuardPolicy.evaluateHealthy(
+            current.moduleVersion,
+            scopeSignature(current.hostVersion, current.fingerprint),
+            current.resetEpoch,
+        )
         val updated = current.copy(
             pending = false,
             pendingStartMs = 0L,
-            crashCount = 0,
-            windowStartMs = 0L,
+            crashCount = clean.strikes,
+            windowStartMs = clean.windowStartAtMs,
             updatedAtMs = nowMs,
         )
         writeStateLocked(updated)
@@ -288,8 +307,8 @@ internal class GalleryCrashGuard(
     companion object {
         const val SCHEMA_VERSION = 1
         const val HEALTHY_DELAY_MS = 15_000L
-        const val CRASH_WINDOW_MS = 600_000L
-        const val CRASH_THRESHOLD = 3
+        const val CRASH_WINDOW_MS = CrashGuardPolicy.DEFAULT_STRIKE_WINDOW_MS
+        const val CRASH_THRESHOLD = CrashGuardPolicy.DEFAULT_MAX_STRIKES
         const val GUARD_DIR_NAME = "galleryonedrive_guard"
         const val GUARD_FILE_NAME = "guard.properties"
         const val LOCK_FILE_NAME = "guard.lock"
@@ -340,6 +359,8 @@ internal class GalleryCrashGuard(
                 record.importance > ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
             else -> false
         }
+
+        private fun scopeSignature(hostVersion: Long, fingerprint: String): String = "$fingerprint|$hostVersion"
 
         private fun validTimestamp(timestampMs: Long, nowMs: Long): Long =
             if (timestampMs in 1L..nowMs) timestampMs else nowMs

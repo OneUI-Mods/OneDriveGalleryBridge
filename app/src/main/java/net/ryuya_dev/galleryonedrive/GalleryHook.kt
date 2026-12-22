@@ -14,6 +14,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Log
+import dev.ryuya.xposedkit.AutoDeoptSession
+import java.lang.reflect.Method
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -29,6 +31,8 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 class GalleryHook : XposedModule() {
     private var process = ""
     @Volatile private var albumBindings = emptyMap<Int, List<CloudAlbumCover>>()
+    @Volatile private var deoptSession: AutoDeoptSession? = null
+    private val deoptimizedClasses = ConcurrentHashMap.newKeySet<Class<*>>()
     private val attached = AtomicBoolean(false)
     private val installedFeatures = ConcurrentHashMap.newKeySet<String>()
     private val worker = Executors.newSingleThreadExecutor { task ->
@@ -106,6 +110,18 @@ class GalleryHook : XposedModule() {
             return
         }
 
+        deoptSession?.retire()
+        deoptimizedClasses.clear()
+        val session = AutoDeoptSession(
+            module = this,
+            loader = loader,
+            moduleInfo = runCatching { moduleApplicationInfo }.getOrNull(),
+            moduleVersion = BuildConfig.VERSION_CODE,
+            feature = "gallery_bridge",
+            logTag = TAG,
+        )
+        deoptSession = session
+
         // 起動後 15 秒の安定動作を確認できたらメインスレッド応答確認のうえワーカーで healthy() を記録する。
         Handler(Looper.getMainLooper()).postDelayed({
             worker.execute {
@@ -134,6 +150,7 @@ class GalleryHook : XposedModule() {
 
         val missedFeatures = GalleryDexResolvers.ALL_FEATURES.filterNot { it in hitFeatures }
         if (missedFeatures.isEmpty()) {
+            session.scheduleCallGraph(app)
             Log.i(TAG, "Gallery bridge attached synchronously from cache (${hitFeatures.size} features)")
             return
         }
@@ -148,6 +165,15 @@ class GalleryHook : XposedModule() {
                 }
                 Log.i(TAG, "Gallery bridge background scan finished (${missedFeatures.size} features)")
             }.onFailure { Log.e(TAG, "Gallery bridge background DexKit scan failed", it) }
+            session.scheduleCallGraph(app)
+        }
+    }
+
+    private fun recordHook(method: Method) {
+        deoptSession?.record(method)
+        // 複数の機能が同じクラスをフックする場合も、第1層の最適化解除はクラスごとに一度だけ行う。
+        if (deoptimizedClasses.add(method.declaringClass)) {
+            deoptSession?.deoptimizeClassesSync(method.declaringClass)
         }
     }
 
@@ -213,6 +239,7 @@ class GalleryHook : XposedModule() {
                 result
             }
         }
+        recordHook(method)
         Log.i(TAG, "Gallery query bridge attached")
     }
 
@@ -238,7 +265,8 @@ class GalleryHook : XposedModule() {
         val setSummary = preference.getMethod("setSummary", CharSequence::class.java)
         val setPersistent = preference.getMethod("setPersistent", Boolean::class.javaPrimitiveType)
         val onClick = preference.getMethod("setOnPreferenceClickListener", listener)
-        hook(owner.getDeclaredMethod("loadPreference")).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+        val loadPref = owner.getDeclaredMethod("loadPreference")
+        hook(loadPref).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
             .intercept { chain ->
                 val result = chain.proceed()
                 runCatching {
@@ -274,6 +302,7 @@ class GalleryHook : XposedModule() {
                 }.onFailure { Log.w(TAG, "OneDrive settings entry skipped", it) }
                 result
             }
+        recordHook(loadPref)
     }
 
     private fun openBridgeSettings(activity: android.app.Activity) {
@@ -330,6 +359,7 @@ class GalleryHook : XposedModule() {
             }
             original
         }
+        recordHook(method)
     }
 
     private fun installAlbumFileIdsHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
@@ -394,6 +424,7 @@ class GalleryHook : XposedModule() {
             }
             chain.proceed()
         }
+        recordHook(method)
     }
 
     private fun installSecMpFileHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
@@ -425,6 +456,7 @@ class GalleryHook : XposedModule() {
                 result
             }
         }
+        recordHook(method)
     }
 
     private fun installAlbumListHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
@@ -458,6 +490,7 @@ class GalleryHook : XposedModule() {
                 Log.i(TAG, "Album ${method.name}: size=${list.size} OneDrive folders=$found")
                 result
             }
+            recordHook(method)
         }
     }
 
@@ -483,6 +516,7 @@ class GalleryHook : XposedModule() {
                 result
             }
         }
+        recordHook(method)
     }
 
     private fun installThumbnailHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
@@ -507,6 +541,7 @@ class GalleryHook : XposedModule() {
                 }.onFailure { Log.w(TAG, "OneDrive thumbnail unavailable: ${it.javaClass.simpleName}") }
                     .getOrNull()
             }
+            recordHook(method)
         }
     }
 

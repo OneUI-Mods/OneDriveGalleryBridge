@@ -181,7 +181,7 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
             put("done", if (skipped) 2 else if (page.next == null) 1 else 0)
         }, "remote_id=?", arrayOf(parent))
         db.execSQL("UPDATE scan_folders SET listed_count=listed_count+? WHERE remote_id=?",
-            arrayOf(page.listedCount, parent))
+            arrayOf<Any>(page.listedCount, parent))
     }
 
     private fun applyPending(db: SQLiteDatabase, full: Boolean, root: GalleryFolder, prune: Boolean) {
