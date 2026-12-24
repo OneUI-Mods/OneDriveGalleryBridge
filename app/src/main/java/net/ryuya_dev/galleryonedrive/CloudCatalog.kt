@@ -24,9 +24,13 @@ internal data class CatalogProgress(val mediaCount: Int, val albumCount: Int, va
 internal const val FIRST_CLOUD_ALBUM_ID = 1_987_340_902
 internal const val LAST_CLOUD_ALBUM_ID = 1_999_999_999
 
-/** Metadata only. Originals and thumbnails are never written into this database. */
+/** メタデータだけを保存し、原本やサムネイルはデータベースに書き込まない。 */
 internal class CloudCatalog(private val context: Context, name: String = "cloud-catalog.db") :
     SQLiteOpenHelper(context, name, null, 4) {
+    init {
+        setWriteAheadLoggingEnabled(true)
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE entries (file_id INTEGER PRIMARY KEY AUTOINCREMENT, remote_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, taken_ms INTEGER NOT NULL, revision TEXT NOT NULL)")
         db.execSQL("CREATE INDEX entries_date ON entries(taken_ms DESC)")
@@ -42,7 +46,7 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
             db.execSQL("ALTER TABLE scan_folders ADD COLUMN expected_count INTEGER")
             db.execSQL("ALTER TABLE scan_folders ADD COLUMN listed_count INTEGER NOT NULL DEFAULT 0")
             if (db.rawQuery("SELECT 1 FROM state WHERE key='scan_cursor'", null).use { it.moveToFirst() }) {
-                // Older pages did not record raw item counts. Restart the walk with the published catalog intact.
+                // 旧版には取得件数の記録がないため、公開済みのカタログを残して走査をやり直す。
                 db.delete("state", "key IN ('scan_cursor','scan_partial')", null)
                 db.delete("scan_folders", null, null)
                 db.delete("pending", null, null)
@@ -77,12 +81,14 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
     }
 
     fun refresh(graph: OneDriveGraph, shouldStop: () -> Boolean = { false }) = synchronized(LOCK) {
+        if (shouldStop()) throw IOException("Catalog refresh stopped")
         val db = writableDatabase
         if (!scanning()) {
             val folder = graph.galleryFolder()
             if (shouldStop()) throw IOException("Catalog refresh stopped")
             if (folder == null) {
                 clear()
+                if (shouldStop()) throw IOException("Catalog refresh stopped")
                 putState("scope_state", "missing")
                 context.contentResolver.notifyChange(CloudCatalogProvider.ITEMS, null)
                 return@synchronized
@@ -102,6 +108,7 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
                 putState("scan_partial", if (!hasPublishedItems) "1" else "0")
                 putState("scan_cursor", folder.id)
                 queueFolder(db, folder.id, folder.childCount)
+                if (shouldStop()) throw IOException("Catalog refresh stopped")
                 db.setTransactionSuccessful()
             } finally { db.endTransaction() }
             context.contentResolver.notifyChange(CloudCatalogProvider.ITEMS, null)
@@ -137,6 +144,7 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
                     putState("scope_state", "ready")
                     db.delete("state", "key IN ('scan_cursor','scan_partial')", null)
                 }
+                if (shouldStop()) throw IOException("Catalog refresh stopped")
                 db.setTransactionSuccessful()
             } finally { db.endTransaction() }
             if (publish || batchIndex % 2 == 0) context.contentResolver.notifyChange(CloudCatalogProvider.ITEMS, null)
@@ -216,7 +224,7 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
                 }
             }
         }
-        // Apply moves before hiding folders that no longer belong to the live hierarchy.
+        // 移動を反映してから、現在の階層に属さなくなったフォルダーを非表示にする。
         if (prune) db.execSQL("""
             WITH RECURSIVE reachable(remote_id) AS (
                 SELECT ?
@@ -339,19 +347,22 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
     }
 
     fun resetCheckpoint() {
-        writableDatabase.delete("state", "key IN ('scan_cursor','scan_partial')", null)
+        synchronized(LOCK) {
+            writableDatabase.delete("state", "key IN ('scan_cursor','scan_partial')", null)
+        }
     }
 
-    fun clear() {
-        writableDatabase.beginTransaction()
+    fun clear() = synchronized(LOCK) {
+        val db = writableDatabase
+        db.beginTransaction()
         try {
-            writableDatabase.delete("entries", null, null)
-            writableDatabase.delete("pending", null, null)
-            writableDatabase.delete("folders", null, null)
-            writableDatabase.delete("scan_folders", null, null)
-            writableDatabase.delete("state", null, null)
-            writableDatabase.setTransactionSuccessful()
-        } finally { writableDatabase.endTransaction() }
+            db.delete("entries", null, null)
+            db.delete("pending", null, null)
+            db.delete("folders", null, null)
+            db.delete("scan_folders", null, null)
+            db.delete("state", null, null)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     private fun state(key: String): String? = readableDatabase.rawQuery(

@@ -66,7 +66,7 @@ class BridgeSettingsActivity : AppCompatActivity() {
                     account.disconnect()
                     lifecycleScope.launch {
                         withContext(Dispatchers.IO) { CloudCatalogWorker.stop(applicationContext) }
-                        finish()
+                        if (!isFinishing && !isDestroyed) finish()
                     }
                 }.show()
         })
@@ -86,6 +86,7 @@ class BridgeSettingsActivity : AppCompatActivity() {
         scopeCard.addBlock(button(R.string.bridge_storage, style = R.attr.bridgeTextButtonStyle) {
             lifecycleScope.launch {
                 val quota = withContext(Dispatchers.IO) { runCatching { OneDriveGraph(account.accessToken()).quota() }.getOrNull() }
+                if (isFinishing || isDestroyed) return@launch
                 val message = if (quota == null || quota.total <= 0) getString(R.string.bridge_storage_unavailable)
                 else getString(R.string.bridge_storage_value, Formatter.formatFileSize(this@BridgeSettingsActivity, quota.used),
                     Formatter.formatFileSize(this@BridgeSettingsActivity, quota.total))
@@ -203,6 +204,7 @@ class BridgeSettingsActivity : AppCompatActivity() {
 
     private fun chooseAlbums() = lifecycleScope.launch {
         val albums = withContext(Dispatchers.IO) { CloudCatalog(applicationContext).use { it.albums(includeExcluded = true) } }
+        if (isFinishing || isDestroyed) return@launch
         if (albums.isEmpty()) {
             MaterialAlertDialogBuilder(this@BridgeSettingsActivity).setTitle(R.string.bridge_sync_albums)
                 .setMessage(R.string.bridge_no_albums).setPositiveButton(android.R.string.ok, null).show()

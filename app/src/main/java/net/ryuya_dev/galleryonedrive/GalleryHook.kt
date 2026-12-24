@@ -15,6 +15,9 @@ import android.os.Looper
 import android.os.Process
 import android.util.Log
 import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.HookTransaction
+import dev.ryuya.xposedkit.ProcessGuards
+import dev.ryuya.xposedkit.UnlockGate
 import java.lang.reflect.Method
 import java.text.Normalizer
 import java.util.Locale
@@ -45,7 +48,7 @@ class GalleryHook : XposedModule() {
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
-        if (!param.isFirstPackage || param.packageName != GALLERY || process != GALLERY) {
+        if (!isTargetGalleryProcess(param.packageName, process, param.isFirstPackage)) {
             detach()
             return
         }
@@ -55,8 +58,13 @@ class GalleryHook : XposedModule() {
             val app = chain.thisObject as? Application
             if (app?.packageName == GALLERY && attached.compareAndSet(false, true)) {
                 runCatching {
-                    initializeGalleryBridge(app, param.classLoader)
-                }.onFailure { Log.e(TAG, "Gallery bridge initialization unavailable", it) }
+                    val loader = param.classLoader
+                    UnlockGate.whenUnlocked(app) {
+                        runCatching {
+                            initializeGalleryBridge(app, loader)
+                        }.onFailure { Log.e(TAG, "Gallery bridge initialization unavailable", it) }
+                    }
+                }.onFailure { Log.e(TAG, "Gallery unlock check failed", it) }
             }
             result
         }
@@ -179,25 +187,38 @@ class GalleryHook : XposedModule() {
 
     private fun installFeature(app: Application, loader: ClassLoader, feature: String, allowScan: Boolean) {
         if (!installedFeatures.add(feature)) return
-        val outcome = runCatching {
+        val tx = HookTransaction { error -> Log.w(TAG, "Gallery hook rollback failed ($feature)", error) }
+        val hookedMethods = ArrayList<Method>()
+        runCatching {
             when (feature) {
-                GalleryDexResolvers.FEATURE_QUERY -> installQueryHook(app, loader, allowScan)
-                GalleryDexResolvers.FEATURE_THUMBNAIL -> installThumbnailHook(app, loader, allowScan)
-                GalleryDexResolvers.FEATURE_LOCAL_ALBUM -> installLocalAlbumHook(app, loader, allowScan)
-                GalleryDexResolvers.FEATURE_ALBUM_LIST -> installAlbumListHook(app, loader, allowScan)
-                GalleryDexResolvers.FEATURE_SECMP_FILE -> installSecMpFileHook(app, loader, allowScan)
-                GalleryDexResolvers.FEATURE_ALBUM_FILE_IDS -> installAlbumFileIdsHook(app, loader, allowScan)
-                GalleryDexResolvers.FEATURE_ONDEMAND_MEDIA -> installOnDemandMediaHook(app, loader, allowScan)
-                GalleryDexResolvers.FEATURE_SETTINGS -> installGallerySettings(app, loader, allowScan)
+                GalleryDexResolvers.FEATURE_QUERY -> installQueryHook(app, loader, allowScan, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_THUMBNAIL -> installThumbnailHook(app, loader, allowScan, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_LOCAL_ALBUM -> installLocalAlbumHook(app, loader, allowScan, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_ALBUM_LIST -> installAlbumListHook(app, loader, allowScan, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_SECMP_FILE -> installSecMpFileHook(app, loader, allowScan, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_ALBUM_FILE_IDS -> installAlbumFileIdsHook(app, loader, allowScan, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_ONDEMAND_MEDIA -> installOnDemandMediaHook(app, loader, allowScan, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_SETTINGS -> installGallerySettings(app, loader, allowScan, tx, hookedMethods)
             }
-        }
-        outcome.onFailure {
+        }.onFailure {
+            tx.rollback()
             installedFeatures.remove(feature)
             Log.e(TAG, "Gallery hook unavailable ($feature)", it)
+            return
         }
+        tx.commit()
+        // 確定したフックだけを記録し、最適化解除の失敗が他の機能に波及しないようにする。
+        runCatching { hookedMethods.forEach(::recordHook) }
+            .onFailure { Log.w(TAG, "Gallery hook deoptimization failed ($feature)", it) }
     }
 
-    private fun installQueryHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+    private fun installQueryHook(
+        app: Application,
+        loader: ClassLoader,
+        allowScan: Boolean,
+        tx: HookTransaction,
+        hookedMethods: MutableList<Method>,
+    ) {
         val dex = GalleryDexResolvers.resolveQuery(app, allowScan)
         val params = Class.forName(
             dex?.queryParams ?: "com.samsung.android.gallery.database.dal.abstraction.query.QueryParams",
@@ -218,7 +239,7 @@ class GalleryHook : XposedModule() {
         val fileId = params.getMethod("getFileId")
         val fileIds = params.getMethod("getFileIds")
         val maxFileId = params.getField("maxFileId")
-        hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+        val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             val result = chain.proceed() as? Cursor ?: return@intercept null
             try {
                 val query = chain.args[0]
@@ -239,11 +260,18 @@ class GalleryHook : XposedModule() {
                 result
             }
         }
-        recordHook(method)
+        tx.addHook(handle)
+        hookedMethods.add(method)
         Log.i(TAG, "Gallery query bridge attached")
     }
 
-    private fun installGallerySettings(app: Application, loader: ClassLoader, allowScan: Boolean) {
+    private fun installGallerySettings(
+        app: Application,
+        loader: ClassLoader,
+        allowScan: Boolean,
+        tx: HookTransaction,
+        hookedMethods: MutableList<Method>,
+    ) {
         val dex = GalleryDexResolvers.resolveSettings(app, allowScan)
         val owner = Class.forName(dex?.settingFragment ?: "com.samsung.android.gallery.settings.ui.SettingFragment", false, loader)
         val preference = Class.forName("androidx.preference.Preference", false, loader)
@@ -266,7 +294,7 @@ class GalleryHook : XposedModule() {
         val setPersistent = preference.getMethod("setPersistent", Boolean::class.javaPrimitiveType)
         val onClick = preference.getMethod("setOnPreferenceClickListener", listener)
         val loadPref = owner.getDeclaredMethod("loadPreference")
-        hook(loadPref).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+        val handle = hook(loadPref).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
             .intercept { chain ->
                 val result = chain.proceed()
                 runCatching {
@@ -302,7 +330,8 @@ class GalleryHook : XposedModule() {
                 }.onFailure { Log.w(TAG, "OneDrive settings entry skipped", it) }
                 result
             }
-        recordHook(loadPref)
+        tx.addHook(handle)
+        hookedMethods.add(loadPref)
     }
 
     private fun openBridgeSettings(activity: android.app.Activity) {
@@ -329,7 +358,13 @@ class GalleryHook : XposedModule() {
         }
     }
 
-    private fun installOnDemandMediaHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+    private fun installOnDemandMediaHook(
+        app: Application,
+        loader: ClassLoader,
+        allowScan: Boolean,
+        tx: HookTransaction,
+        hookedMethods: MutableList<Method>,
+    ) {
         val dex = GalleryDexResolvers.resolveOnDemandMedia(app, allowScan)
         val owner = Class.forName(dex?.timeline ?: "com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
         val blackboard = Class.forName(dex?.blackboard ?: "com.samsung.android.gallery.support.blackboard.Blackboard", false, loader)
@@ -339,7 +374,7 @@ class GalleryHook : XposedModule() {
         val itemLoader = Class.forName(dex?.mediaItemLoader ?: "com.samsung.android.gallery.module.data.MediaItemLoader", false, loader)
             .getMethod("load", Cursor::class.java)
         val getFileId = mediaItem.getMethod("getFileId")
-        hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+        val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             val original = chain.proceed()
             try {
                 @Suppress("UNCHECKED_CAST")
@@ -359,10 +394,17 @@ class GalleryHook : XposedModule() {
             }
             original
         }
-        recordHook(method)
+        tx.addHook(handle)
+        hookedMethods.add(method)
     }
 
-    private fun installAlbumFileIdsHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+    private fun installAlbumFileIdsHook(
+        app: Application,
+        loader: ClassLoader,
+        allowScan: Boolean,
+        tx: HookTransaction,
+        hookedMethods: MutableList<Method>,
+    ) {
         val dex = GalleryDexResolvers.resolveAlbumFileIds(app, allowScan)
         val owner = Class.forName(dex?.timeline ?: "com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
         val candidates = Class.forName(dex?.candidates ?: "com.samsung.android.gallery.module.dataset.MediaDataEntire\$Candidates", false, loader)
@@ -376,7 +418,7 @@ class GalleryHook : XposedModule() {
         val addAlbum = params.getMethod("addAlbumId", Int::class.javaPrimitiveType)
         val dbQuery = Class.forName(dex?.dbCompat ?: "com.samsung.android.gallery.database.dal.DbCompat", false, loader)
             .getMethod("query", params)
-        hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+        val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             try {
                 val location = getLocation.invoke(chain.thisObject) as? String
                 val uri = location?.let(Uri::parse)
@@ -410,7 +452,7 @@ class GalleryHook : XposedModule() {
                         cursors[5]?.close()
                         cursors[5] = cursor
                         if (!cloudOnly) {
-                            // Native day and aspect-ratio tables describe the local rows only.
+                            // 既存の日付別・縦横比別のテーブルにはローカルの行しか含まれない。
                             for (index in intArrayOf(1, 3)) {
                                 cursors[index]?.close()
                                 cursors[index] = null
@@ -424,10 +466,17 @@ class GalleryHook : XposedModule() {
             }
             chain.proceed()
         }
-        recordHook(method)
+        tx.addHook(handle)
+        hookedMethods.add(method)
     }
 
-    private fun installSecMpFileHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+    private fun installSecMpFileHook(
+        app: Application,
+        loader: ClassLoader,
+        allowScan: Boolean,
+        tx: HookTransaction,
+        hookedMethods: MutableList<Method>,
+    ) {
         val dex = GalleryDexResolvers.resolveSecMpFile(app, allowScan)
         val owner = Class.forName(dex?.secMpCompat ?: "com.samsung.android.gallery.database.dal.mp.SecMpCompat", false, loader)
         val params = owner.getDeclaredField("mQueryParams").apply { isAccessible = true }
@@ -439,7 +488,7 @@ class GalleryHook : XposedModule() {
         val getFileIds = params.type.getMethod("getFileIds")
         val maxFileId = params.type.getField("maxFileId")
         val method = owner.getDeclaredMethod("query")
-        hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+        val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             val result = chain.proceed() as? Cursor ?: return@intercept null
             try {
                 val query = params.get(chain.thisObject)
@@ -456,10 +505,17 @@ class GalleryHook : XposedModule() {
                 result
             }
         }
-        recordHook(method)
+        tx.addHook(handle)
+        hookedMethods.add(method)
     }
 
-    private fun installAlbumListHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+    private fun installAlbumListHook(
+        app: Application,
+        loader: ClassLoader,
+        allowScan: Boolean,
+        tx: HookTransaction,
+        hookedMethods: MutableList<Method>,
+    ) {
         val dex = GalleryDexResolvers.resolveAlbumList(app, allowScan)
         val owner = Class.forName(dex?.mediaDataNested ?: "com.samsung.android.gallery.module.dataset.MediaDataNested", false, loader)
         val item = Class.forName(dex?.mediaItem ?: "com.samsung.android.gallery.module.data.MediaItem", false, loader)
@@ -469,7 +525,7 @@ class GalleryHook : XposedModule() {
         val full = owner.getDeclaredMethod("createFullList", Array<Cursor>::class.java,
             ArrayList::class.java)
         for (method in listOf(fake, full)) {
-            hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+            val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                 if (method == full) {
                     runCatching {
                         @Suppress("UNCHECKED_CAST")
@@ -490,17 +546,24 @@ class GalleryHook : XposedModule() {
                 Log.i(TAG, "Album ${method.name}: size=${list.size} OneDrive folders=$found")
                 result
             }
-            recordHook(method)
+            tx.addHook(handle)
+            hookedMethods.add(method)
         }
     }
 
-    private fun installLocalAlbumHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+    private fun installLocalAlbumHook(
+        app: Application,
+        loader: ClassLoader,
+        allowScan: Boolean,
+        tx: HookTransaction,
+        hookedMethods: MutableList<Method>,
+    ) {
         val dex = GalleryDexResolvers.resolveLocalAlbum(app, allowScan)
         val owner = Class.forName(dex?.localAlbumsApi ?: "com.samsung.android.gallery.database.dal.local.LocalAlbumsApi", false, loader)
         val method = owner.getDeclaredMethod("getAlbumCursor", Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType)
-        hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+        val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             val result = chain.proceed() as? Cursor ?: return@intercept null
             val flags = chain.args.map { it as? Boolean ?: false }
             val mainAlbums = flags == listOf(false, false, false, false) ||
@@ -516,10 +579,17 @@ class GalleryHook : XposedModule() {
                 result
             }
         }
-        recordHook(method)
+        tx.addHook(handle)
+        hookedMethods.add(method)
     }
 
-    private fun installThumbnailHook(app: Application, loader: ClassLoader, allowScan: Boolean) {
+    private fun installThumbnailHook(
+        app: Application,
+        loader: ClassLoader,
+        allowScan: Boolean,
+        tx: HookTransaction,
+        hookedMethods: MutableList<Method>,
+    ) {
         val dex = GalleryDexResolvers.resolveThumbnail(app, allowScan)
         val request = Class.forName(dex?.reqInfo ?: "com.samsung.android.gallery.module.thumbnail.type.ReqInfo", false, loader)
         val owner = Class.forName(dex?.loader ?: "com.samsung.android.gallery.module.thumbnail.logic.UriThumbnailLoaderImpl", false, loader)
@@ -527,7 +597,7 @@ class GalleryHook : XposedModule() {
         val size = request.getField("targetSize")
         for (name in listOf("getImageThumbnail", "getVideoThumbnail")) {
             val method = owner.getDeclaredMethod(name, request)
-            hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+            val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                 val req = chain.args[0]
                 val uri = (path.get(req) as? String)?.let(Uri::parse)
                 if (uri?.authority != CloudStreamProvider.AUTHORITY ||
@@ -541,7 +611,8 @@ class GalleryHook : XposedModule() {
                 }.onFailure { Log.w(TAG, "OneDrive thumbnail unavailable: ${it.javaClass.simpleName}") }
                     .getOrNull()
             }
-            recordHook(method)
+            tx.addHook(handle)
+            hookedMethods.add(method)
         }
     }
 
@@ -549,6 +620,19 @@ class GalleryHook : XposedModule() {
         private const val TAG = "OneDriveGalleryBridge"
         private const val GALLERY = "com.sec.android.gallery3d"
         private val diagnosticQueries = AtomicInteger()
+
+        internal fun isTargetGalleryProcess(
+            packageName: String,
+            processName: String?,
+            isFirstPackage: Boolean,
+            isolated: Boolean = ProcessGuards.isIsolatedProcess(),
+        ): Boolean = packageName == GALLERY && ProcessGuards.isEligibleAppProcess(
+            packageName = packageName,
+            processName = processName,
+            isFirstPackage = isFirstPackage,
+            requireMainProcess = true,
+            isolated = isolated,
+        )
     }
 }
 

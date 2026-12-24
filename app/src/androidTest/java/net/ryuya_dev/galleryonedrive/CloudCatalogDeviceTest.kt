@@ -1,15 +1,21 @@
 package net.ryuya_dev.galleryonedrive
 
+import android.database.DatabaseUtils
 import android.database.MatrixCursor
 import android.graphics.BitmapFactory
 import android.os.ParcelFileDescriptor
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -102,6 +108,85 @@ class CloudCatalogDeviceTest {
         } finally {
             app.deleteDatabase(database)
         }
+    }
+
+    @Test fun stopBeforeBatchCommitRollsBackStagedMetadata() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = "catalog-stop-before-commit-test.db"
+        app.deleteDatabase(database)
+        try {
+            CloudCatalog(app, database).use { catalog ->
+                val db = catalog.writableDatabase
+                assertTrue(db.isWriteAheadLoggingEnabled)
+                val error = assertThrows(IOException::class.java) {
+                    catalog.refresh(singlePhotoGraph()) {
+                        // 初期化は確定させ、取得した写真を反映したトランザクション内でだけ停止する。
+                        db.inTransaction() && DatabaseUtils.queryNumEntries(db, "entries") == 1L
+                    }
+                }
+                assertEquals("Catalog refresh stopped", error.message)
+                assertFalse(db.inTransaction())
+            }
+            CloudCatalog(app, database).use { catalog ->
+                for (table in listOf("entries", "pending", "folders")) {
+                    assertEquals(table, 0L, DatabaseUtils.queryNumEntries(catalog.readableDatabase, table))
+                }
+                // 走査開始時のチェックポイントは残り、ページの進捗は巻き戻される。
+                val progress = catalog.progress()
+                assertTrue(progress.scanning)
+                assertFalse(progress.ready)
+                assertEquals(0, progress.foldersDone)
+                assertEquals(0L, progress.itemsRead)
+            }
+        } finally {
+            app.deleteDatabase(database)
+        }
+    }
+
+    @Test fun clearFromAnotherInstanceWaitsForRefreshAndRemovesAllMetadata() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = "catalog-concurrent-clear-test.db"
+        app.deleteDatabase(database)
+        val clearStarted = CountDownLatch(1)
+        val clear = FutureTask<Unit> {
+            CloudCatalog(app, database).use { other ->
+                assertTrue(other.writableDatabase.isWriteAheadLoggingEnabled)
+                clearStarted.countDown()
+                other.clear()
+            }
+        }
+        val clearThread = Thread(clear, "CatalogClear")
+        try {
+            val graph = singlePhotoGraph {
+                // SQLite の書き込みロックがないページ取得中にも、別インスタンスの削除は待機する。
+                clearThread.start()
+                assertTrue(clearStarted.await(5, TimeUnit.SECONDS))
+                assertThrows(TimeoutException::class.java) { clear.get(250, TimeUnit.MILLISECONDS) }
+            }
+            CloudCatalog(app, database).use { it.refresh(graph) }
+            clear.get(5, TimeUnit.SECONDS)
+            CloudCatalog(app, database).use { catalog ->
+                for (table in listOf("entries", "pending", "folders", "scan_folders", "state")) {
+                    assertEquals(table, 0L, DatabaseUtils.queryNumEntries(catalog.readableDatabase, table))
+                }
+            }
+        } finally {
+            clearThread.join(5_000)
+            app.deleteDatabase(database)
+        }
+    }
+
+    private fun singlePhotoGraph(onPageRequest: () -> Unit = {}) = OneDriveGraph("fixture") { url ->
+        val body = when {
+            url.path.startsWith("/v1.0/me/drive/root:/") ->
+                """{"id":"gallery","name":"Galaxy Gallery","folder":{"childCount":1}}"""
+            url.path == "/v1.0/me/drive/items/gallery/children" -> {
+                onPageRequest()
+                """{"value":[{"id":"photo","name":"photo.jpg","file":{"mimeType":"image/jpeg"},"size":123}]}"""
+            }
+            else -> error("Unexpected request: ${url.path}")
+        }
+        fixtureResponse(url, body)
     }
 
     private fun fixtureResponse(endpoint: URL, body: String, status: Int = 200) = object : HttpURLConnection(endpoint) {
