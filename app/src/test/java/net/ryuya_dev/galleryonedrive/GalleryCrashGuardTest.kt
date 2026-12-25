@@ -336,6 +336,20 @@ class GalleryCrashGuardTest {
     }
 
     @Test
+    fun failedManualResetPreservesTheBlockAndAllowsRetry() {
+        val prefs = InMemorySharedPreferences()
+        assertTrue(GalleryGuardStore.recordReport(prefs, true, 3, 7L, 41, 100L, "fp", 150L))
+        val before = GalleryGuardStore.readUiStatus(prefs, 41, 100L, "fp")
+        prefs.commitSucceeds = false
+        assertFalse(GalleryGuardStore.requestManualReset(prefs, nowMs = 200L))
+        assertEquals(before, GalleryGuardStore.readUiStatus(prefs, 41, 100L, "fp"))
+        prefs.commitSucceeds = true
+        assertTrue(GalleryGuardStore.requestManualReset(prefs, nowMs = 300L))
+        assertEquals(8L, GalleryGuardStore.readResetEpoch(prefs))
+        assertFalse(GalleryGuardStore.readUiStatus(prefs, 41, 100L, "fp").blocked)
+    }
+
+    @Test
     fun guardStoreUsesCommitIgnoresStaleReportsAndAutoClearsOnVersionChange() {
         val prefs = InMemorySharedPreferences()
 
@@ -364,8 +378,8 @@ class GalleryCrashGuardTest {
         assertEquals(0, afterUpdate.crashCount)
 
         // 手動リセットは commit() で永続化し resetEpoch を進める
-        val nextEpoch = GalleryGuardStore.requestManualReset(prefs, nowMs = 2_000L)
-        assertEquals(1L, nextEpoch)
+        assertTrue(GalleryGuardStore.requestManualReset(prefs, nowMs = 2_000L))
+        assertEquals(1L, GalleryGuardStore.readResetEpoch(prefs))
         assertEquals(2, prefs.commitCount)
         assertEquals(0, prefs.applyCount)
         assertFalse(GalleryGuardStore.readUiStatus(prefs, 33, 100L, "fp-1").blocked)
@@ -390,6 +404,7 @@ class GalleryCrashGuardTest {
 /** commit()/apply()/clear() 呼び出し回数を記録できるインメモリ SharedPreferences フェイク。 */
 internal class InMemorySharedPreferences : SharedPreferences {
     private val data = LinkedHashMap<String, Any?>()
+    var commitSucceeds = true
     var commitCount: Int = 0
         private set
     var applyCount: Int = 0
@@ -468,7 +483,7 @@ internal class InMemorySharedPreferences : SharedPreferences {
         override fun commit(): Boolean {
             flush()
             commitCount++
-            return true
+            return commitSucceeds
         }
 
         override fun apply() {

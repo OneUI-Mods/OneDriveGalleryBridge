@@ -8,6 +8,7 @@ import android.database.ContentObserver
 import android.text.format.Formatter
 import android.view.Gravity
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -45,6 +46,7 @@ class BridgeSettingsActivity : AppCompatActivity() {
         prefs = BridgePreferences(this)
         val screen = BridgeScreen(this, R.string.bridge_settings, back = true)
         val body = screen.body
+        val generation = account.generation
         val connected = account.connected
 
         val accountCard = insetColumn()
@@ -63,10 +65,16 @@ class BridgeSettingsActivity : AppCompatActivity() {
                 .setMessage(R.string.bridge_disconnect_message)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.bridge_disconnect) { _, _ ->
-                    account.disconnect()
+                    val saved = (application as BridgeApplication).disconnectAccount(generation)
                     lifecycleScope.launch {
-                        withContext(Dispatchers.IO) { CloudCatalogWorker.stop(applicationContext) }
-                        if (!isFinishing && !isDestroyed) finish()
+                        if (!saved.await()) {
+                            Toast.makeText(this@BridgeSettingsActivity, R.string.bridge_disconnect_failed, Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
+                        if (account.cleanupPending) {
+                            Toast.makeText(applicationContext, R.string.bridge_cleanup_pending, Toast.LENGTH_LONG).show()
+                        }
+                        finish()
                     }
                 }.show()
         })
@@ -134,8 +142,15 @@ class BridgeSettingsActivity : AppCompatActivity() {
             R.string.bridge_guard_active, Material.attr.colorOnSurfaceVariant)
         guardCard.addBlock(guardStatus, 6)
         guardReset = button(R.string.bridge_guard_reset, style = Material.attr.materialButtonOutlinedStyle) {
-            GalleryGuardStore.requestManualReset(this)
-            updateGuardStatus(resetNotice = true)
+            guardReset.isEnabled = false
+            lifecycleScope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    runCatching { GalleryGuardStore.requestManualReset(applicationContext) }.getOrDefault(false)
+                }
+                guardReset.isEnabled = true
+                if (saved) updateGuardStatus(resetNotice = true)
+                else guardStatus.setText(R.string.bridge_guard_reset_failed)
+            }
         }
         guardCard.addBlock(guardReset, 12)
         body.addBlock(card(guardCard), 16)
@@ -169,7 +184,7 @@ class BridgeSettingsActivity : AppCompatActivity() {
         if (!account.connected) return
         statusJob?.cancel()
         statusJob = lifecycleScope.launch {
-            val snapshot = withContext(Dispatchers.IO) { CloudCatalog(applicationContext).use { it.progress() } }
+            val snapshot = withContext(Dispatchers.IO) { CloudCatalog.shared(applicationContext).progress() }
             val running = manualState == WorkInfo.State.RUNNING || periodicState == WorkInfo.State.RUNNING
             syncStatus.text = catalogStatus(snapshot, running,
                 manualState == WorkInfo.State.ENQUEUED || manualState == WorkInfo.State.BLOCKED,
@@ -203,7 +218,7 @@ class BridgeSettingsActivity : AppCompatActivity() {
         }
 
     private fun chooseAlbums() = lifecycleScope.launch {
-        val albums = withContext(Dispatchers.IO) { CloudCatalog(applicationContext).use { it.albums(includeExcluded = true) } }
+        val albums = withContext(Dispatchers.IO) { CloudCatalog.shared(applicationContext).albums(includeExcluded = true) }
         if (isFinishing || isDestroyed) return@launch
         if (albums.isEmpty()) {
             MaterialAlertDialogBuilder(this@BridgeSettingsActivity).setTitle(R.string.bridge_sync_albums)

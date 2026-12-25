@@ -89,4 +89,7 @@
     <string name="bridge_guard_blocked">%1$d回連続のクラッシュを検知したためフックを停止中です。更新または手動リセットで再開できます。</string>
     <string name="bridge_guard_reset">保護状態をリセット</string>
     <string name="bridge_guard_reset_done">保護状態をリセットしました。Samsungギャラリーを開き直すと反映されます。</string>
+    <string name="bridge_disconnect_failed">連携解除を保存できませんでした。もう一度お試しください。</string>
+    <string name="bridge_cleanup_pending">連携を解除しました。アルバム一覧の削除は次回起動時に再開します。</string>
+    <string name="bridge_guard_reset_failed">クラッシュ保護をリセットできませんでした。もう一度お試しください。</string>
 </resources>

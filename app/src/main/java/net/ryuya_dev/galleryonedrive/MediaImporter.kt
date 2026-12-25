@@ -23,7 +23,7 @@ internal class MediaImporter(context: Context, private val path: String = ALBUM_
         val key = fingerprint(if (path == ALBUM_PATH) id else "$path:$id", size, modified)
         val previous = history.find(key)
         if (previous != null) {
-            // Rows from interrupted copies remain pending. Nothing else is removed.
+            // 中断されたコピーの保留行だけを削除する。
             when (queryPending(previous)) {
                 false -> return false
                 true -> resolver.delete(previous, null, null)
@@ -64,7 +64,7 @@ internal class MediaImporter(context: Context, private val path: String = ALBUM_
             if (resolver.update(pending, publish, null, null) != 1) throw IOException("Could not publish media")
             return true
         } catch (failure: Exception) {
-            // Only this import's newly allocated row is eligible for rollback.
+            // 今回の取り込みで新規作成した行だけを取り消す。
             if (runCatching { queryPending(pending) }.getOrNull() == true) {
                 runCatching { resolver.delete(pending, null, null) }
             }

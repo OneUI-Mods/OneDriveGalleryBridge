@@ -9,7 +9,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Bundle
 
-/** Exposes metadata, never OAuth credentials or Graph download URLs, to Samsung Gallery. */
+/** Samsung ギャラリーへメタデータだけを公開し、認証情報とダウンロード URL は渡さない。 */
 class CloudCatalogProvider : ContentProvider() {
     override fun onCreate() = true
 
@@ -58,80 +58,86 @@ class CloudCatalogProvider : ContentProvider() {
         selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
         val app = requireNotNull(context)
         requireGalleryCaller(app)
-        val catalog = CloudCatalog(app)
-        try {
-            val albumId = uri.getQueryParameter("album_id")?.let {
-                it.toInt().also { id -> require(id in FIRST_CLOUD_ALBUM_ID..LAST_CLOUD_ALBUM_ID) }
-            }
-            if (uri.pathSegments == listOf("albums")) {
-                require(projection == null)
-                return MatrixCursor(ALBUM_COLUMNS).apply {
-                    catalog.albums().forEach { album ->
-                        val cover = album.cover
-                        addRow(arrayOf<Any>(album.id, album.name, album.count, cover.fileId,
-                            cover.remoteId, cover.mime, cover.size, cover.takenMs))
-                    }
+        val catalog = CloudCatalog.shared(app)
+        val albumId = uri.getQueryParameter("album_id")?.let {
+            it.toInt().also { id -> require(id in FIRST_CLOUD_ALBUM_ID..LAST_CLOUD_ALBUM_ID) }
+        }
+        val path = uri.pathSegments
+        val endpoint = path.singleOrNull()
+        if (endpoint == "albums") {
+            require(projection == null)
+            return MatrixCursor(ALBUM_COLUMNS).apply {
+                catalog.albums().forEach { album ->
+                    val cover = album.cover
+                    addRow(arrayOf<Any>(album.id, album.name, album.count, cover.fileId,
+                        cover.remoteId, cover.mime, cover.size, cover.takenMs))
                 }
             }
-            val columns = projection?.map { it }?.toTypedArray() ?:
-                when (uri.pathSegments.firstOrNull()) {
-                    "count" -> arrayOf("count")
-                    "days" -> DAY_COLUMNS
-                    else -> COLUMNS
-                }
-            require(columns.all { it in COLUMNS || it in DAY_COLUMNS })
-            if (uri.pathSegments == listOf("count")) {
-                require(columns.contentEquals(arrayOf("count")))
-                return MatrixCursor(columns).apply { addRow(arrayOf(catalog.count(albumId))) }
+        }
+        if ((endpoint == "items" || endpoint == "ids") &&
+            projection?.size == 1 && projection[0] == "file_id") {
+            val limit = uri.getQueryParameter("limit")?.toIntOrNull()
+                ?: if (endpoint == "items") CATALOG_PAGE_SIZE else null
+            return catalog.fileIds(albumId, limit, uri.getQueryParameter("offset")?.toIntOrNull() ?: 0)
+        }
+        val columns = projection?.let { Array(it.size, it::get) } ?:
+            when (endpoint) {
+                "count" -> arrayOf("count")
+                "days" -> DAY_COLUMNS
+                else -> COLUMNS
             }
-            if (uri.pathSegments == listOf("days")) {
-                require(columns.all { it in DAY_COLUMNS })
-                return MatrixCursor(columns).apply { catalog.days(albumId).forEach { day ->
-                    addRow(columns.map { column -> when (column) {
-                        "day" -> day.day
-                        "taken_ms" -> day.takenMs
-                        "count" -> day.count
-                        else -> null
-                    } })
-                } }
-            }
-            if (uri.pathSegments == listOf("ids")) {
-                require(columns.all { it == "file_id" || it == "taken_ms" })
-                return MatrixCursor(columns).apply {
-                    catalog.datedIds(albumId).forEach { item ->
-                        addRow(Array(columns.size) { if (columns[it] == "file_id") item.id else item.takenMs })
-                    }
-                }
-            }
-            val rows: List<CatalogItem> = when (uri.pathSegments) {
-                listOf("items") -> catalog.items(uri.getQueryParameter("limit")?.toIntOrNull() ?: 1000,
-                    uri.getQueryParameter("offset")?.toIntOrNull() ?: 0, albumId)
-                listOf("find") -> {
-                    val ids = uri.getQueryParameter("ids").orEmpty().split(',')
-                    require(ids.size <= 500)
-                    catalog.findByStableIds(ids.mapNotNull(String::toLongOrNull).toSet())
-                }
-                else -> if (uri.pathSegments.size == 2 && uri.pathSegments[0] == "find") {
-                    catalog.findByStableId(uri.pathSegments[1].toLongOrNull() ?: -1L)?.let { listOf(it) }.orEmpty()
-                } else throw IllegalArgumentException("Unknown catalog URI")
-            }
+        require(columns.all { it in COLUMNS || it in DAY_COLUMNS })
+        if (endpoint == "count") {
+            require(columns.contentEquals(arrayOf("count")))
+            return MatrixCursor(columns).apply { addRow(arrayOf(catalog.count(albumId))) }
+        }
+        if (endpoint == "days") {
+            require(columns.all { it in DAY_COLUMNS })
+            return MatrixCursor(columns).apply { catalog.days(albumId).forEach { day ->
+                addRow(columns.map { column -> when (column) {
+                    "day" -> day.day
+                    "taken_ms" -> day.takenMs
+                    "count" -> day.count
+                    else -> null
+                } })
+            } }
+        }
+        if (endpoint == "ids") {
+            require(columns.all { it == "file_id" || it == "taken_ms" })
             return MatrixCursor(columns).apply {
-                rows.forEach { item ->
-                    addRow(columns.map { column -> when (column) {
-                        "file_id" -> item.fileId
-                        "remote_id" -> item.remoteId
-                        "name" -> item.name
-                        "mime" -> item.mime
-                        "size" -> item.size
-                        "taken_ms" -> item.takenMs
-                        "revision" -> item.revision
-                        "album_id" -> item.albumId
-                        "album_name" -> item.albumName
-                        else -> null
-                    } })
+                catalog.datedIds(albumId).forEach { item ->
+                    addRow(Array(columns.size) { if (columns[it] == "file_id") item.id else item.takenMs })
                 }
             }
-        } finally { catalog.close() }
+        }
+        val rows: List<CatalogItem> = when (endpoint) {
+            "items" -> catalog.items(uri.getQueryParameter("limit")?.toIntOrNull() ?: CATALOG_PAGE_SIZE,
+                uri.getQueryParameter("offset")?.toIntOrNull() ?: 0, albumId)
+            "find" -> {
+                val ids = uri.getQueryParameter("ids").orEmpty().split(',')
+                require(ids.size <= 500)
+                catalog.findByStableIds(ids.mapNotNull(String::toLongOrNull).toSet())
+            }
+            else -> if (path.size == 2 && path[0] == "find") {
+                catalog.findByStableId(path[1].toLongOrNull() ?: -1L)?.let { listOf(it) }.orEmpty()
+            } else throw IllegalArgumentException("Unknown catalog URI")
+        }
+        return MatrixCursor(columns).apply {
+            rows.forEach { item ->
+                addRow(columns.map { column -> when (column) {
+                    "file_id" -> item.fileId
+                    "remote_id" -> item.remoteId
+                    "name" -> item.name
+                    "mime" -> item.mime
+                    "size" -> item.size
+                    "taken_ms" -> item.takenMs
+                    "revision" -> item.revision
+                    "album_id" -> item.albumId
+                    "album_name" -> item.albumName
+                    else -> null
+                } })
+            }
+        }
     }
 
     override fun getType(uri: Uri): String? {

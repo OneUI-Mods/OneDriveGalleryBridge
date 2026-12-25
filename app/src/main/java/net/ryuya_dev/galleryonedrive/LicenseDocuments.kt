@@ -267,13 +267,37 @@ class LicenseDocumentsActivity : AppCompatActivity() {
         LicenseEntry(packageName, getString(R.string.app_name), "Notice", project = true) {
             getString(R.string.catalog_no_project_license)
         },
-        LicenseEntry("androidx.work:work-runtime", "WorkManager", "Apache-2.0", "2.11.2") {
+        LicenseEntry("androidx.work:work-runtime", "WorkManager", "Apache-2.0", "2.12.0") {
             readAsset("ui-licenses/apache.txt")
         },
         LicenseEntry("com.google.android.material:material", "Material Components", "Apache-2.0", "1.14.0") {
             readAsset("ui-licenses/apache.txt")
         },
+        LicenseEntry("dev.ryuya.xposedkit:xposed-runtime-kit", "xposed-runtime-kit", "MIT", "0.2.2") {
+            readAsset("ui-licenses/xposed-runtime-kit.txt")
+        },
+        LicenseEntry("org.luckypray:dexkit", "DexKit", "Apache-2.0 / LGPL-3.0", "2.3.1",
+            note = "Android · Apache-2.0\nCore · LGPL-3.0\nhttps://github.com/LuckyPray/DexKit/tree/2.3.1") {
+            readAsset("ui-licenses/apache.txt") + "\n" +
+                readAsset("ui-licenses/DexKit-Core-LGPL-3.0.txt") + "\n" + readAsset("ui-licenses/GPL-3.0.txt")
+        },
         LicenseEntry("net.openid:appauth", "AppAuth", "Apache-2.0", "0.11.1") {
+            readAsset("ui-licenses/apache.txt")
+        },
+        LicenseEntry("io.github.libxposed:api", "libxposed API", "Apache-2.0", "102.0.0",
+            note = getString(R.string.license_compile_only)) {
+            readAsset("ui-licenses/apache.txt")
+        },
+        LicenseEntry("junit:junit", "JUnit", "EPL-1.0", "4.13.2",
+            note = getString(R.string.license_test_only)) {
+            readAsset("ui-licenses/junit.txt")
+        },
+        LicenseEntry("androidx.test:runner", "AndroidX Test Runner", "Apache-2.0", "1.7.0",
+            note = getString(R.string.license_test_only)) {
+            readAsset("ui-licenses/apache.txt")
+        },
+        LicenseEntry("androidx.test.ext:junit", "AndroidX Test JUnit", "Apache-2.0", "1.3.0",
+            note = getString(R.string.license_test_only)) {
             readAsset("ui-licenses/apache.txt")
         },
     )

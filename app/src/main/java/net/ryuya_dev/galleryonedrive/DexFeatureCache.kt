@@ -167,14 +167,13 @@ internal object DexFeatureCache {
         return "$feature|s$schemaVersion|m$moduleVersion|sdk$sdkInt|$fingerprint|hv$hostVersionCode|hu$hostLastUpdateTime|$apkPart"
     }
 
-    private fun collectHostIdentity(context: Context?, fallbackApkPath: String?): HostIdentity? {
-        val appInfo = context?.applicationInfo
+    fun collectHostIdentity(context: Context): HostIdentity? {
+        val appInfo = context.applicationInfo
         val paths = LinkedHashSet<String>()
-        appInfo?.sourceDir?.takeIf { it.isNotEmpty() }?.let(paths::add)
-        appInfo?.splitSourceDirs?.forEach { split ->
+        appInfo.sourceDir?.takeIf { it.isNotEmpty() }?.let(paths::add)
+        appInfo.splitSourceDirs?.forEach { split ->
             if (!split.isNullOrEmpty()) paths.add(split)
         }
-        fallbackApkPath?.takeIf { it.isNotEmpty() }?.let(paths::add)
 
         val apks = paths.mapNotNull { path ->
             val file = File(path)
@@ -185,12 +184,10 @@ internal object DexFeatureCache {
             }
         }
         if (apks.isEmpty()) return null
-        val primary = fallbackApkPath?.takeIf { path -> apks.any { it.path == path } }
-            ?: appInfo?.sourceDir?.takeIf { path -> apks.any { it.path == path } }
-            ?: apks.first().path
+        val primary = apks.first().path
 
         val packageInfo = runCatching {
-            context?.packageManager?.getPackageInfo(
+            context.packageManager.getPackageInfo(
                 context.packageName,
                 PackageManager.PackageInfoFlags.of(0),
             )
@@ -204,67 +201,42 @@ internal object DexFeatureCache {
         )
     }
 
-    private fun currentKey(feature: String, identity: HostIdentity): String = buildKey(
-        feature = feature,
-        schemaVersion = SCHEMA_VERSION,
-        moduleVersion = BuildConfig.VERSION_CODE,
-        sdkInt = Build.VERSION.SDK_INT,
-        fingerprint = Build.FINGERPRINT,
-        hostVersionCode = identity.versionCode,
-        hostLastUpdateTime = identity.lastUpdateTime,
-        apks = identity.apks,
+    /** 同期フックとバックグラウンド解析で同一の世代情報と一括照会結果を使う。 */
+    class Batch(
+        val identity: HostIdentity?,
+        val keys: Map<String, String>,
+        val hits: Set<String>,
+        val readSucceeded: Boolean,
     )
 
-    /**
-     * 複数機能のキャッシュを 1 回の unstable ContentProvider IPC でまとめて読み出し、
-     * メモリキャッシュへ展開した上でヒットした機能名セットを返す。
-     */
-    fun readBatch(context: Context, features: List<String>): Set<String> {
-        if (features.isEmpty()) return emptySet()
-        val identity = collectHostIdentity(context, context.applicationInfo.sourceDir) ?: return emptySet()
-        val hits = LinkedHashSet<String>()
-        val missingKeys = ArrayList<String>()
-        val keyToFeature = LinkedHashMap<String, String>()
-
-        for (feature in features) {
-            val key = currentKey(feature, identity)
-            if (memory.containsKey(key)) {
-                hits.add(feature)
-            } else {
-                missingKeys.add(key)
-                keyToFeature[key] = feature
-            }
-        }
-        if (missingKeys.isEmpty()) return hits
-
-        val remote = readBatchRemote(context, missingKeys)
-        for ((key, entry) in remote) {
-            memory[key] = entry
-            keyToFeature[key]?.let(hits::add)
-        }
-        return hits
+    fun readBatch(context: Context, identity: HostIdentity?, features: List<String>): Batch {
+        if (identity == null) return Batch(null, emptyMap(), emptySet(), false)
+        val suffix = buildKey(
+            "", SCHEMA_VERSION, BuildConfig.VERSION_CODE, Build.VERSION.SDK_INT, Build.FINGERPRINT,
+            identity.versionCode, identity.lastUpdateTime, identity.apks,
+        )
+        val keys = features.associateWith { it + suffix }
+        val missing = keys.values.filterNot(memory::containsKey)
+        val remote = if (missing.isEmpty()) emptyMap() else readBatchRemote(context, missing)
+        if (remote != null) memory.putAll(remote)
+        return Batch(identity, keys, keys.filterValues(memory::containsKey).keys, remote != null)
     }
 
-    /**
-     * 機能単位で DexKit 解析を実行またはキャッシュから復元する。
-     * `allowScan = false` の場合はキャッシュヒット時のみ結果を返し、スキャンは一切行わない。
-     */
+    /** 一括照会で未登録と確定した機能は個別照会せず、ワーカーで解析する。 */
     fun resolve(
-        context: Context?,
-        apkPath: String?,
+        context: Context,
+        batch: Batch,
         feature: String,
-        allowScan: Boolean = true,
         scan: (DexKitBridge) -> Map<String, String>?,
     ): Map<String, String>? {
-        val identity = collectHostIdentity(context, apkPath) ?: return null
-        val key = currentKey(feature, identity)
-
+        val identity = batch.identity ?: return null
+        val key = batch.keys[feature] ?: return null
         memory[key]?.let { cached ->
             return cached.bindings.takeIf { cached.state == STATE_READY }
         }
-        if (!allowScan) return null
-
-        val persisted = context?.let { readRemote(it, key) }
+        // 同期適用対象では、解析もプロバイダーへの再照会も行わない。
+        if (feature in batch.hits) return null
+        val persisted = if (batch.readSucceeded) null else readRemote(context, key)
         if (persisted != null) {
             memory[key] = persisted
             return persisted.bindings.takeIf { persisted.state == STATE_READY }
@@ -295,7 +267,7 @@ internal object DexFeatureCache {
         }.getOrNull() ?: return null
 
         memory[key] = entry
-        context?.let { writeRemote(it, key, entry) }
+        writeRemote(context, key, entry)
         return entry.bindings.takeIf { entry.state == STATE_READY }
     }
 
@@ -327,15 +299,15 @@ internal object DexFeatureCache {
         return parseReplyBundle(reply)
     }
 
-    private fun readBatchRemote(context: Context, keys: List<String>): Map<String, CachedEntry> {
+    private fun readBatchRemote(context: Context, keys: List<String>): Map<String, CachedEntry>? {
         val reply = withUnstableProvider(context) { client ->
             client.call(
                 METHOD_READ_BATCH,
                 null,
                 Bundle().apply { putStringArrayList(KEY_CACHE_KEYS, ArrayList(keys)) },
             )
-        } ?: return emptyMap()
-        val entriesBundle = reply.getBundle(KEY_ENTRIES) ?: return emptyMap()
+        } ?: return null
+        val entriesBundle = reply.getBundle(KEY_ENTRIES) ?: return null
         val result = LinkedHashMap<String, CachedEntry>()
         for (key in keys) {
             val itemBundle = entriesBundle.getBundle(key) ?: continue

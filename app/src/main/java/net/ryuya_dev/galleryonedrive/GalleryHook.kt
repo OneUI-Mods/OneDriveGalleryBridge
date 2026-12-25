@@ -22,7 +22,9 @@ import java.lang.reflect.Method
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import io.github.libxposed.api.XposedInterface
@@ -38,9 +40,10 @@ class GalleryHook : XposedModule() {
     private val deoptimizedClasses = ConcurrentHashMap.newKeySet<Class<*>>()
     private val attached = AtomicBoolean(false)
     private val installedFeatures = ConcurrentHashMap.newKeySet<String>()
-    private val worker = Executors.newSingleThreadExecutor { task ->
+    // 遅延した安定動作の報告も受け付け、すべての作業が終わったら待機スレッドを解放する。
+    private val worker = ThreadPoolExecutor(1, 1, 20, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
         Thread(task, "GalleryBridgeDexWorker").apply { isDaemon = true }
-    }
+    }.apply { allowCoreThreadTimeOut(true) }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         process = param.processName
@@ -72,7 +75,8 @@ class GalleryHook : XposedModule() {
 
     /** CrashGuard 判定・1 回 IPC キャッシュ一括取得・ヒット分同期適用・ミス分バックグラウンド解析を実行する。 */
     private fun initializeGalleryBridge(app: Application, loader: ClassLoader) {
-        val hostVersion = runCatching {
+        val identity = DexFeatureCache.collectHostIdentity(app)
+        val hostVersion = identity?.versionCode ?: runCatching {
             app.packageManager.getPackageInfo(
                 GALLERY,
                 PackageManager.PackageInfoFlags.of(0),
@@ -149,10 +153,11 @@ class GalleryHook : XposedModule() {
         }, GalleryCrashGuard.HEALTHY_DELAY_MS)
 
         // 1 回の unstable ContentProvider IPC で全 8 機能のキャッシュを一括取得する。
-        val hitFeatures = DexFeatureCache.readBatch(app, GalleryDexResolvers.ALL_FEATURES)
+        val batch = DexFeatureCache.readBatch(app, identity, GalleryDexResolvers.ALL_FEATURES)
+        val hitFeatures = batch.hits
         for (feature in GalleryDexResolvers.ALL_FEATURES) {
             if (feature in hitFeatures) {
-                installFeature(app, loader, feature, allowScan = false)
+                installFeature(app, loader, feature, batch)
             }
         }
 
@@ -166,9 +171,9 @@ class GalleryHook : XposedModule() {
         // キャッシュミス時はメインスレッドで同期スキャンせず、LazyBridge 共有のままバックグラウンドで解析する。
         worker.execute {
             runCatching {
-                DexFeatureCache.withLazyBridge(app, app.applicationInfo.sourceDir) {
+                DexFeatureCache.withLazyBridge(app, identity?.primaryApkPath) {
                     for (feature in missedFeatures) {
-                        installFeature(app, loader, feature, allowScan = true)
+                        installFeature(app, loader, feature, batch)
                     }
                 }
                 Log.i(TAG, "Gallery bridge background scan finished (${missedFeatures.size} features)")
@@ -185,20 +190,20 @@ class GalleryHook : XposedModule() {
         }
     }
 
-    private fun installFeature(app: Application, loader: ClassLoader, feature: String, allowScan: Boolean) {
+    private fun installFeature(app: Application, loader: ClassLoader, feature: String, batch: DexFeatureCache.Batch) {
         if (!installedFeatures.add(feature)) return
         val tx = HookTransaction { error -> Log.w(TAG, "Gallery hook rollback failed ($feature)", error) }
         val hookedMethods = ArrayList<Method>()
         runCatching {
             when (feature) {
-                GalleryDexResolvers.FEATURE_QUERY -> installQueryHook(app, loader, allowScan, tx, hookedMethods)
-                GalleryDexResolvers.FEATURE_THUMBNAIL -> installThumbnailHook(app, loader, allowScan, tx, hookedMethods)
-                GalleryDexResolvers.FEATURE_LOCAL_ALBUM -> installLocalAlbumHook(app, loader, allowScan, tx, hookedMethods)
-                GalleryDexResolvers.FEATURE_ALBUM_LIST -> installAlbumListHook(app, loader, allowScan, tx, hookedMethods)
-                GalleryDexResolvers.FEATURE_SECMP_FILE -> installSecMpFileHook(app, loader, allowScan, tx, hookedMethods)
-                GalleryDexResolvers.FEATURE_ALBUM_FILE_IDS -> installAlbumFileIdsHook(app, loader, allowScan, tx, hookedMethods)
-                GalleryDexResolvers.FEATURE_ONDEMAND_MEDIA -> installOnDemandMediaHook(app, loader, allowScan, tx, hookedMethods)
-                GalleryDexResolvers.FEATURE_SETTINGS -> installGallerySettings(app, loader, allowScan, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_QUERY -> installQueryHook(app, loader, batch, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_THUMBNAIL -> installThumbnailHook(app, loader, batch, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_LOCAL_ALBUM -> installLocalAlbumHook(app, loader, batch, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_ALBUM_LIST -> installAlbumListHook(app, loader, batch, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_SECMP_FILE -> installSecMpFileHook(app, loader, batch, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_ALBUM_FILE_IDS -> installAlbumFileIdsHook(app, loader, batch, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_ONDEMAND_MEDIA -> installOnDemandMediaHook(app, loader, batch, tx, hookedMethods)
+                GalleryDexResolvers.FEATURE_SETTINGS -> installGallerySettings(app, loader, batch, tx, hookedMethods)
             }
         }.onFailure {
             tx.rollback()
@@ -212,14 +217,48 @@ class GalleryHook : XposedModule() {
             .onFailure { Log.w(TAG, "Gallery hook deoptimization failed ($feature)", it) }
     }
 
+    /** どちらのクエリ入口でも、キーに応じて必要な引数だけを読み取る。 */
+    private class QueryAccess(params: Class<*>) {
+        private val getKey = params.getMethod("getDbKey")
+        private val getAlbums = params.getMethod("getAlbumIdArray")
+        private val getLimit = params.getMethod("getLimitSize")
+        private val getOffset = params.getMethod("getLimitOffset")
+        private val getFileId = params.getMethod("getFileId")
+        private val getFileIds = params.getMethod("getFileIds")
+        private val maxFileId = params.getField("maxFileId")
+
+        fun overlay(app: Application, query: Any?, base: Cursor, includeAlbums: Boolean): Cursor {
+            val key = getKey.invoke(query) as? String ?: return base
+            val files = key == "mp://file/all" || key == "mp://file/allNoGroup"
+            val paged = key == "mp://albums/files" || key == "mp://albums/files/fileIds" ||
+                key == "mp://albums/files/fileIds_ordered"
+            if (!files && !paged && !(includeAlbums && key == "mp://albums") &&
+                key != "mp://albums/files/day" && key != "mp://albums/files/realratio" &&
+                !(key.startsWith("mp://albums/files/") && key.endsWith("/count"))) return base
+
+            val ids = if (files) NO_ALBUMS else getAlbums.invoke(query) as? IntArray ?: return base
+            if (!files && ids.isEmpty()) return base
+            if (!files && key != "mp://albums" && (ids.size != 1 || !GalleryRows.isCloudAlbumId(ids[0]))) return base
+            if (BuildConfig.DEBUG && diagnosticQueries!!.getAndIncrement() < 120) {
+                Log.i(TAG, "Gallery query key=$key albumIds=${ids.size} columns=${base.columnNames.joinToString(",")}")
+            }
+            return GalleryRows.overlay(app, key, ids,
+                if (paged) (getLimit.invoke(query) as? Int)?.takeIf { it > 0 } ?: CATALOG_PAGE_SIZE else 0,
+                if (paged) (getOffset.invoke(query) as? Int ?: 0).coerceAtLeast(0) else 0,
+                if (files) getFileId.invoke(query) as? Long ?: -1L else -1L,
+                if (files) getFileIds.invoke(query) as? String else null,
+                if (key == "mp://albums/files/fileIds") maxFileId.getLong(query) else -1L, base)
+        }
+    }
+
     private fun installQueryHook(
         app: Application,
         loader: ClassLoader,
-        allowScan: Boolean,
+        batch: DexFeatureCache.Batch,
         tx: HookTransaction,
         hookedMethods: MutableList<Method>,
     ) {
-        val dex = GalleryDexResolvers.resolveQuery(app, allowScan)
+        val dex = GalleryDexResolvers.resolveQuery(app, batch)
         val params = Class.forName(
             dex?.queryParams ?: "com.samsung.android.gallery.database.dal.abstraction.query.QueryParams",
             false,
@@ -232,31 +271,13 @@ class GalleryHook : XposedModule() {
             Class.forName("com.samsung.android.gallery.database.dal.DbCompat", false, loader)
                 .getDeclaredMethod("query", params)
         }
-        val key = params.getMethod("getDbKey")
-        val albumIds = params.getMethod("getAlbumIdArray")
-        val limit = params.getMethod("getLimitSize")
-        val offset = params.getMethod("getLimitOffset")
-        val fileId = params.getMethod("getFileId")
-        val fileIds = params.getMethod("getFileIds")
-        val maxFileId = params.getField("maxFileId")
+        val access = QueryAccess(params)
         val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             val result = chain.proceed() as? Cursor ?: return@intercept null
             try {
-                val query = chain.args[0]
-                val dbKey = key.invoke(query) as? String ?: return@intercept result
-                val ids = albumIds.invoke(query) as? IntArray ?: intArrayOf()
-                if (dbKey == "mp://albums" && ids.isEmpty()) return@intercept result
-                if (diagnosticQueries.getAndIncrement() < 120) {
-                    Log.i(TAG, "Gallery query key=$dbKey albumIds=${ids.size} columns=${result.columnNames.joinToString(",")}")
-                }
-                val pageSize = (limit.invoke(query) as? Int ?: 0).takeIf { it > 0 } ?: 1000
-                val pageOffset = (offset.invoke(query) as? Int ?: 0).coerceAtLeast(0)
-                val requestedFileId = (fileId.invoke(query) as? Long) ?: -1L
-                val requestedFileIds = fileIds.invoke(query) as? String
-                GalleryRows.overlay(app, dbKey, ids, pageSize, pageOffset, requestedFileId,
-                    requestedFileIds, maxFileId.getLong(query), result)
+                access.overlay(app, chain.args[0], result, includeAlbums = true)
             } catch (error: Throwable) {
-                Log.w(TAG, "Gallery bridge row skipped: ${error.javaClass.simpleName}")
+                if (BuildConfig.DEBUG) Log.w(TAG, "Gallery bridge row skipped", error)
                 result
             }
         }
@@ -268,11 +289,11 @@ class GalleryHook : XposedModule() {
     private fun installGallerySettings(
         app: Application,
         loader: ClassLoader,
-        allowScan: Boolean,
+        batch: DexFeatureCache.Batch,
         tx: HookTransaction,
         hookedMethods: MutableList<Method>,
     ) {
-        val dex = GalleryDexResolvers.resolveSettings(app, allowScan)
+        val dex = GalleryDexResolvers.resolveSettings(app, batch)
         val owner = Class.forName(dex?.settingFragment ?: "com.samsung.android.gallery.settings.ui.SettingFragment", false, loader)
         val preference = Class.forName("androidx.preference.Preference", false, loader)
         val group = Class.forName("androidx.preference.PreferenceGroup", false, loader)
@@ -326,8 +347,8 @@ class GalleryHook : XposedModule() {
                         }
                     })
                     add.invoke(parent, row)
-                    Log.i(TAG, "OneDrive settings entry attached")
-                }.onFailure { Log.w(TAG, "OneDrive settings entry skipped", it) }
+                    if (BuildConfig.DEBUG) Log.i(TAG, "OneDrive settings entry attached")
+                }.onFailure { if (BuildConfig.DEBUG) Log.w(TAG, "OneDrive settings entry skipped", it) }
                 result
             }
         tx.addHook(handle)
@@ -361,11 +382,11 @@ class GalleryHook : XposedModule() {
     private fun installOnDemandMediaHook(
         app: Application,
         loader: ClassLoader,
-        allowScan: Boolean,
+        batch: DexFeatureCache.Batch,
         tx: HookTransaction,
         hookedMethods: MutableList<Method>,
     ) {
-        val dex = GalleryDexResolvers.resolveOnDemandMedia(app, allowScan)
+        val dex = GalleryDexResolvers.resolveOnDemandMedia(app, batch)
         val owner = Class.forName(dex?.timeline ?: "com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
         val blackboard = Class.forName(dex?.blackboard ?: "com.samsung.android.gallery.support.blackboard.Blackboard", false, loader)
         val method = owner.getDeclaredMethod("buildTempDataMapInternal", String::class.java,
@@ -388,9 +409,9 @@ class GalleryHook : XposedModule() {
                         map[getFileId.invoke(item) as Long] = item
                     }
                 }
-                Log.i(TAG, "OneDrive on-demand items supplied: ${ids.size}")
+                if (BuildConfig.DEBUG) Log.i(TAG, "OneDrive on-demand items supplied: ${ids.size}")
             } catch (error: Throwable) {
-                Log.w(TAG, "OneDrive on-demand item unavailable", error)
+                if (BuildConfig.DEBUG) Log.w(TAG, "OneDrive on-demand item unavailable", error)
             }
             original
         }
@@ -401,11 +422,11 @@ class GalleryHook : XposedModule() {
     private fun installAlbumFileIdsHook(
         app: Application,
         loader: ClassLoader,
-        allowScan: Boolean,
+        batch: DexFeatureCache.Batch,
         tx: HookTransaction,
         hookedMethods: MutableList<Method>,
     ) {
-        val dex = GalleryDexResolvers.resolveAlbumFileIds(app, allowScan)
+        val dex = GalleryDexResolvers.resolveAlbumFileIds(app, batch)
         val owner = Class.forName(dex?.timeline ?: "com.samsung.android.gallery.module.dataset.MediaDataTimeline2", false, loader)
         val candidates = Class.forName(dex?.candidates ?: "com.samsung.android.gallery.module.dataset.MediaDataEntire\$Candidates", false, loader)
         val method = owner.getDeclaredMethod("preprocessCursors", Array<Cursor>::class.java, candidates)
@@ -419,7 +440,7 @@ class GalleryHook : XposedModule() {
         val dbQuery = Class.forName(dex?.dbCompat ?: "com.samsung.android.gallery.database.dal.DbCompat", false, loader)
             .getMethod("query", params)
         val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-            try {
+            runCatching {
                 val location = getLocation.invoke(chain.thisObject) as? String
                 val uri = location?.let(Uri::parse)
                 val albumId = uri?.getQueryParameter("id")?.toIntOrNull()
@@ -435,9 +456,9 @@ class GalleryHook : XposedModule() {
                         val ids = if (cloudOnly) {
                             GalleryRows.allFileIds(app, scopeId)
                         } else {
-                            val localIds = GalleryRows.readIds(checkNotNull(localCursor))
                             val cloudIds = linked.flatMap { GalleryRows.allDatedIds(app, it.id) }
-                            if (cloudIds.isEmpty()) return@intercept chain.proceed()
+                            if (cloudIds.isEmpty()) return@runCatching
+                            val localIds = GalleryRows.readIds(checkNotNull(localCursor))
                             val query = newQuery.newInstance("mp://albums/files")
                             addAlbum.invoke(query, scopeId)
                             val localDates = runCatching {
@@ -449,20 +470,21 @@ class GalleryHook : XposedModule() {
                         setExtras.invoke(cursor, Bundle().apply {
                             putString("dataHash", "${ids.hashCode()}_${ids.size}")
                         })
-                        cursors[5]?.close()
                         cursors[5] = cursor
+                        runCatching { localCursor?.close() }
                         if (!cloudOnly) {
                             // 既存の日付別・縦横比別のテーブルにはローカルの行しか含まれない。
-                            for (index in intArrayOf(1, 3)) {
-                                cursors[index]?.close()
+                            for (index in 1..3 step 2) {
+                                val old = cursors[index]
                                 cursors[index] = null
+                                runCatching { old?.close() }
                             }
                         }
-                        Log.i(TAG, "Album file IDs supplied: ${ids.size}, linked folders=${linked.size}")
+                        if (BuildConfig.DEBUG) Log.i(TAG, "Album file IDs supplied: ${ids.size}, linked folders=${linked.size}")
                     }
                 }
-            } catch (error: Throwable) {
-                Log.w(TAG, "OneDrive album file IDs unavailable", error)
+            }.onFailure { error ->
+                if (BuildConfig.DEBUG) Log.w(TAG, "OneDrive album file IDs unavailable", error)
             }
             chain.proceed()
         }
@@ -473,35 +495,21 @@ class GalleryHook : XposedModule() {
     private fun installSecMpFileHook(
         app: Application,
         loader: ClassLoader,
-        allowScan: Boolean,
+        batch: DexFeatureCache.Batch,
         tx: HookTransaction,
         hookedMethods: MutableList<Method>,
     ) {
-        val dex = GalleryDexResolvers.resolveSecMpFile(app, allowScan)
+        val dex = GalleryDexResolvers.resolveSecMpFile(app, batch)
         val owner = Class.forName(dex?.secMpCompat ?: "com.samsung.android.gallery.database.dal.mp.SecMpCompat", false, loader)
         val params = owner.getDeclaredField("mQueryParams").apply { isAccessible = true }
-        val getKey = params.type.getMethod("getDbKey")
-        val getIds = params.type.getMethod("getAlbumIdArray")
-        val getLimit = params.type.getMethod("getLimitSize")
-        val getOffset = params.type.getMethod("getLimitOffset")
-        val getFileId = params.type.getMethod("getFileId")
-        val getFileIds = params.type.getMethod("getFileIds")
-        val maxFileId = params.type.getField("maxFileId")
+        val access = QueryAccess(params.type)
         val method = owner.getDeclaredMethod("query")
         val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             val result = chain.proceed() as? Cursor ?: return@intercept null
             try {
-                val query = params.get(chain.thisObject)
-                val key = getKey.invoke(query) as? String ?: return@intercept result
-                if (!key.startsWith("mp://albums/files") && key != "mp://file/all" &&
-                    key != "mp://file/allNoGroup") return@intercept result
-                val ids = getIds.invoke(query) as? IntArray ?: intArrayOf()
-                GalleryRows.overlay(app, key, ids, (getLimit.invoke(query) as? Int ?: 0)
-                    .takeIf { it > 0 } ?: 1000, (getOffset.invoke(query) as? Int ?: 0).coerceAtLeast(0),
-                    (getFileId.invoke(query) as? Long) ?: -1L, getFileIds.invoke(query) as? String,
-                    maxFileId.getLong(query), result)
+                access.overlay(app, params.get(chain.thisObject), result, includeAlbums = false)
             } catch (error: Throwable) {
-                Log.w(TAG, "Gallery media bridge query skipped", error)
+                if (BuildConfig.DEBUG) Log.w(TAG, "Gallery media bridge query skipped", error)
                 result
             }
         }
@@ -512,19 +520,22 @@ class GalleryHook : XposedModule() {
     private fun installAlbumListHook(
         app: Application,
         loader: ClassLoader,
-        allowScan: Boolean,
+        batch: DexFeatureCache.Batch,
         tx: HookTransaction,
         hookedMethods: MutableList<Method>,
     ) {
-        val dex = GalleryDexResolvers.resolveAlbumList(app, allowScan)
+        val dex = GalleryDexResolvers.resolveAlbumList(app, batch)
         val owner = Class.forName(dex?.mediaDataNested ?: "com.samsung.android.gallery.module.dataset.MediaDataNested", false, loader)
-        val item = Class.forName(dex?.mediaItem ?: "com.samsung.android.gallery.module.data.MediaItem", false, loader)
-        val id = item.getMethod("getAlbumID")
-        val fake = owner.getDeclaredMethod("createFakeList", Cursor::class.java,
-            ArrayList::class.java, Boolean::class.javaPrimitiveType)
-        val full = owner.getDeclaredMethod("createFullList", Array<Cursor>::class.java,
-            ArrayList::class.java)
-        for (method in listOf(fake, full)) {
+        val full = owner.getDeclaredMethod("createFullList", Array<Cursor>::class.java, ArrayList::class.java)
+        val id = if (BuildConfig.DEBUG) {
+            Class.forName(dex?.mediaItem ?: "com.samsung.android.gallery.module.data.MediaItem", false, loader)
+                .getMethod("getAlbumID")
+        } else null
+        val methods = if (BuildConfig.DEBUG) {
+            listOf(full, owner.getDeclaredMethod("createFakeList", Cursor::class.java,
+                ArrayList::class.java, Boolean::class.javaPrimitiveType))
+        } else listOf(full)
+        for (method in methods) {
             val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                 if (method == full) {
                     runCatching {
@@ -536,14 +547,15 @@ class GalleryHook : XposedModule() {
                             cursors[0] = GalleryRows.albumOverlay(app, base, plan)
                             if (plan != null) albumBindings = plan.bindings
                         }
-                    }.onFailure { Log.w(TAG, "Full album bridge row skipped", it) }
+                    }.onFailure { if (BuildConfig.DEBUG) Log.w(TAG, "Full album bridge row skipped", it) }
                 }
                 val result = chain.proceed()
-                val list = result as? List<*> ?: return@intercept result
-                val found = list.count { element ->
-                    (id.invoke(element) as? Int)?.let(GalleryRows::isCloudAlbumId) == true
+                if (BuildConfig.DEBUG && id != null && result is List<*>) {
+                    val found = result.count { element ->
+                        (id.invoke(element) as? Int)?.let(GalleryRows::isCloudAlbumId) == true
+                    }
+                    Log.i(TAG, "Album ${method.name}: size=${result.size} OneDrive folders=$found")
                 }
-                Log.i(TAG, "Album ${method.name}: size=${list.size} OneDrive folders=$found")
                 result
             }
             tx.addHook(handle)
@@ -554,28 +566,26 @@ class GalleryHook : XposedModule() {
     private fun installLocalAlbumHook(
         app: Application,
         loader: ClassLoader,
-        allowScan: Boolean,
+        batch: DexFeatureCache.Batch,
         tx: HookTransaction,
         hookedMethods: MutableList<Method>,
     ) {
-        val dex = GalleryDexResolvers.resolveLocalAlbum(app, allowScan)
+        val dex = GalleryDexResolvers.resolveLocalAlbum(app, batch)
         val owner = Class.forName(dex?.localAlbumsApi ?: "com.samsung.android.gallery.database.dal.local.LocalAlbumsApi", false, loader)
         val method = owner.getDeclaredMethod("getAlbumCursor", Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType)
         val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             val result = chain.proceed() as? Cursor ?: return@intercept null
-            val flags = chain.args.map { it as? Boolean ?: false }
-            val mainAlbums = flags == listOf(false, false, false, false) ||
-                flags == listOf(true, true, false, false)
-            if (!mainAlbums) return@intercept result
+            val flags = chain.args
+            if (flags[0] != flags[1] || flags[2] != false || flags[3] != false) return@intercept result
             try {
                 val merged = GalleryRows.localAlbumOverlay(app, result)
                 GalleryRows.albumPlan(merged)?.let { albumBindings = it.bindings }
-                Log.i(TAG, "Local album list: original=${result.count} merged=${merged.count}")
+                if (BuildConfig.DEBUG) Log.i(TAG, "Local album list: original=${result.count} merged=${merged.count}")
                 merged
             } catch (error: Throwable) {
-                Log.w(TAG, "Local album bridge row skipped", error)
+                if (BuildConfig.DEBUG) Log.w(TAG, "Local album bridge row skipped", error)
                 result
             }
         }
@@ -586,11 +596,11 @@ class GalleryHook : XposedModule() {
     private fun installThumbnailHook(
         app: Application,
         loader: ClassLoader,
-        allowScan: Boolean,
+        batch: DexFeatureCache.Batch,
         tx: HookTransaction,
         hookedMethods: MutableList<Method>,
     ) {
-        val dex = GalleryDexResolvers.resolveThumbnail(app, allowScan)
+        val dex = GalleryDexResolvers.resolveThumbnail(app, batch)
         val request = Class.forName(dex?.reqInfo ?: "com.samsung.android.gallery.module.thumbnail.type.ReqInfo", false, loader)
         val owner = Class.forName(dex?.loader ?: "com.samsung.android.gallery.module.thumbnail.logic.UriThumbnailLoaderImpl", false, loader)
         val path = request.getField("path")
@@ -608,7 +618,7 @@ class GalleryHook : XposedModule() {
                 val thumb = CloudStreamProvider.thumbnailUri(uri.pathSegments[1])
                 runCatching {
                     app.contentResolver.openInputStream(thumb)?.use(BitmapFactory::decodeStream)
-                }.onFailure { Log.w(TAG, "OneDrive thumbnail unavailable: ${it.javaClass.simpleName}") }
+                }.onFailure { if (BuildConfig.DEBUG) Log.w(TAG, "OneDrive thumbnail unavailable: ${it.javaClass.simpleName}") }
                     .getOrNull()
             }
             tx.addHook(handle)
@@ -619,7 +629,8 @@ class GalleryHook : XposedModule() {
     companion object {
         private const val TAG = "OneDriveGalleryBridge"
         private const val GALLERY = "com.sec.android.gallery3d"
-        private val diagnosticQueries = AtomicInteger()
+        private val NO_ALBUMS = IntArray(0)
+        private val diagnosticQueries = if (BuildConfig.DEBUG) AtomicInteger() else null
 
         internal fun isTargetGalleryProcess(
             packageName: String,
@@ -640,6 +651,24 @@ internal data class CloudAlbumCover(val id: Int, val name: String, val count: In
     val coverId: Long, val remoteId: String, val mime: String, val size: Long, val takenMs: Long)
 internal data class AlbumMergePlan(val separate: List<CloudAlbumCover>, val bindings: Map<Int, List<CloudAlbumCover>>)
 internal data class DatedId(val id: Long, val takenMs: Long)
+
+/** 代替行の生成に失敗した場合は、呼び出し元が元のカーソルをそのまま利用できる。 */
+internal inline fun <T : AutoCloseable> replaceAfterSuccess(base: T, create: () -> T): T {
+    val replacement = create()
+    runCatching { base.close() }
+    return replacement
+}
+
+/** データベースの取得上限ごとに読み進め、最後のページでは残り件数だけを要求する。 */
+internal inline fun forEachCatalogPage(limit: Int, offset: Int, read: (Int, Int) -> Int) {
+    var consumed = 0
+    while (consumed < limit) {
+        val size = minOf(CATALOG_PAGE_SIZE, limit - consumed)
+        val received = read(size, Math.addExact(offset, consumed))
+        if (received < size) break
+        consumed += size
+    }
+}
 
 internal object GalleryRows {
     private const val FILE_BASE = 4_000_000_000_000_000_000L
@@ -722,7 +751,10 @@ internal object GalleryRows {
             base.moveToPosition(-1)
             while (base.moveToNext()) {
                 if (hidden >= 0 && base.getInt(hidden) == 1) continue
-                if (type >= 0 && base.getInt(type) !in intArrayOf(-1, 0, 5)) continue
+                if (type >= 0) {
+                    val albumType = base.getInt(type)
+                    if (albumType != -1 && albumType != 0 && albumType != 5) continue
+                }
                 val localId = base.getInt(id)
                 if (localId == 0 || isCloudAlbumId(localId)) continue
                 val coverPath = if (path < 0) null else base.getString(path)
@@ -790,54 +822,47 @@ internal object GalleryRows {
         }
         val albumId = albumIds.singleOrNull()
         if (key.startsWith("mp://albums/files") && albumId != null && isCloudAlbumId(albumId)) {
-            if (key.endsWith("/count")) {
-                val columns = base.columnNames
-                base.close()
-                return row(columns, mapOf("__count" to count(context, albumId)))
-            }
-            if (key == "mp://albums/files/day") {
-                val columns = base.columnNames
-                val rows = MatrixCursor(columns)
-                days(context, albumId).forEach { day -> rows.addRow(rowValues(columns, mapOf(
-                    "__day" to day.day, "__dateTaken" to day.takenMs,
-                    "__dateModified" to day.takenMs / 1000, "__count" to day.count))) }
-                base.close()
-                return rows
-            }
-            if (key == "mp://albums/files/fileIds_ordered" || key == "mp://albums/files/fileIds") {
-                val ids = StringBuilder()
-                var consumed = 0
-                while (consumed < limit) {
-                    val page = itemIds(context, albumId, minOf(1000, limit - consumed), offset + consumed)
-                    if (page.isEmpty()) break
-                    page.forEach { id ->
-                        val value = FILE_BASE + id
-                        if (key.endsWith("fileIds_ordered") || maxFileId < 0 || value < maxFileId) {
-                            if (ids.isNotEmpty()) ids.append(',')
-                            ids.append(value)
+            val columns = base.columnNames
+            return replaceAfterSuccess(base) {
+                when {
+                    key.endsWith("/count") -> row(columns, mapOf("__count" to count(context, albumId)))
+                    key == "mp://albums/files/day" -> MatrixCursor(columns).apply {
+                        days(context, albumId).forEach { day -> addRow(rowValues(columns, mapOf(
+                            "__day" to day.day, "__dateTaken" to day.takenMs,
+                            "__dateModified" to day.takenMs / 1000, "__count" to day.count))) }
+                    }
+                    key == "mp://albums/files/fileIds_ordered" || key == "mp://albums/files/fileIds" -> {
+                        val ordered = key.endsWith("fileIds_ordered")
+                        val ids = StringBuilder()
+                        readPages(context, albumId, limit, offset, idsOnly = true) { cursor ->
+                            val value = FILE_BASE + cursor.getLong(0)
+                            if (ordered || maxFileId < 0 || value < maxFileId) {
+                                if (ids.isNotEmpty()) ids.append(',')
+                                ids.append(value)
+                            }
+                        }
+                        MatrixCursor(columns).apply {
+                            addRow(Array<Any?>(columns.size) { if (it == 0 && ids.isNotEmpty()) ids.toString() else null })
                         }
                     }
-                    consumed += page.size
-                    if (page.size < 1000) break
-                }
-                val columns = base.columnNames
-                base.close()
-                return MatrixCursor(columns).apply {
-                    addRow(Array<Any?>(columns.size) { if (it == 0) ids.toString().takeIf(String::isNotEmpty) else null })
+                    key == "mp://albums/files/realratio" -> {
+                        val total = count(context, albumId)
+                        val widths = buildString {
+                            repeat(total) { index ->
+                                if (index != 0) append(',')
+                                append('1')
+                            }
+                        }
+                        row(columns, mapOf("__count" to total, "__widthList" to widths))
+                    }
+                    key == "mp://albums/files" -> MatrixCursor(columns).apply {
+                        readPages(context, albumId, limit, offset, idsOnly = false) { cursor ->
+                            addRow(rowValues(columns, fileValues(readItem(cursor))))
+                        }
+                    }
+                    else -> return base
                 }
             }
-            if (key == "mp://albums/files/realratio") {
-                val total = count(context, albumId)
-                val columns = base.columnNames
-                base.close()
-                return row(columns, mapOf("__count" to total,
-                    "__widthList" to List(total) { "1" }.joinToString(",")))
-            }
-            if (key != "mp://albums/files") return base
-            val rows = MatrixCursor(base.columnNames)
-            for (item in items(context, albumId, limit, offset)) rows.addRow(rowValues(base.columnNames, fileValues(item)))
-            base.close()
-            return rows
         }
         if (key == "mp://file/all" || key == "mp://file/allNoGroup") {
             val targets = requestedFileIds.orEmpty().split(',').mapNotNull(String::toLongOrNull)
@@ -845,7 +870,7 @@ internal object GalleryRows {
             if (targets.isEmpty()) return base
             val rows = MatrixCursor(base.columnNames)
             find(context, targets).forEach { rows.addRow(rowValues(base.columnNames, fileValues(it))) }
-            if (base.count == 0) { base.close(); return rows }
+            if (base.count == 0) return replaceAfterSuccess(base) { rows }
             return MergeCursor(arrayOf(base, rows))
         }
         return base
@@ -890,32 +915,36 @@ internal object GalleryRows {
     private fun rowValues(columns: Array<String>, values: Map<String, Any?>): Array<Any?> =
         Array(columns.size) { values[columns[it]] }
 
-    private fun count(context: Context, albumId: Int): Int = context.contentResolver.query(
+    private fun count(context: Context, albumId: Int): Int = checkNotNull(context.contentResolver.query(
         CloudCatalogProvider.forAlbum(CloudCatalogProvider.COUNT, albumId),
-        arrayOf("count"), null, null, null)?.use { if (it.moveToFirst()) it.getInt(0) else 0 } ?: 0
+        arrayOf("count"), null, null, null)).use {
+        check(it.moveToFirst())
+        it.getInt(0)
+    }
 
-    private fun items(context: Context, albumId: Int, limit: Int, offset: Int): List<CatalogItem> {
-        val uri = CloudCatalogProvider.forAlbum(CloudCatalogProvider.ITEMS, albumId).buildUpon().appendQueryParameter("limit", limit.toString())
-            .appendQueryParameter("offset", offset.toString()).build()
-        return context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            buildList {
-                while (cursor.moveToNext()) add(readItem(cursor))
+    private inline fun readPages(context: Context, albumId: Int, limit: Int, offset: Int,
+        idsOnly: Boolean, consume: (Cursor) -> Unit) {
+        val endpoint = if (idsOnly) CloudCatalogProvider.IDS else CloudCatalogProvider.ITEMS
+        val album = CloudCatalogProvider.forAlbum(endpoint, albumId)
+        val projection = if (idsOnly) arrayOf("file_id") else null
+        forEachCatalogPage(limit, offset) { size, start ->
+            val uri = album.buildUpon().appendQueryParameter("limit", size.toString())
+                .appendQueryParameter("offset", start.toString()).build()
+            checkNotNull(context.contentResolver.query(uri, projection, null, null, null)).use { cursor ->
+                var received = 0
+                while (cursor.moveToNext()) {
+                    consume(cursor)
+                    received++
+                }
+                received
             }
-        }.orEmpty()
+        }
     }
 
     private fun days(context: Context, albumId: Int): List<CatalogDay> =
         context.contentResolver.query(CloudCatalogProvider.forAlbum(CloudCatalogProvider.DAYS, albumId), null, null, null, null)?.use { cursor ->
             buildList { while (cursor.moveToNext()) add(CatalogDay(cursor.getString(0), cursor.getLong(1), cursor.getInt(2))) }
         }.orEmpty()
-
-    private fun itemIds(context: Context, albumId: Int, limit: Int, offset: Int): List<Long> {
-        val uri = CloudCatalogProvider.forAlbum(CloudCatalogProvider.ITEMS, albumId).buildUpon().appendQueryParameter("limit", limit.toString())
-            .appendQueryParameter("offset", offset.toString()).build()
-        return context.contentResolver.query(uri, arrayOf("file_id"), null, null, null)?.use { cursor ->
-            buildList { while (cursor.moveToNext()) add(cursor.getLong(0)) }
-        }.orEmpty()
-    }
 
     private fun readItem(cursor: Cursor) = CatalogItem(cursor.getLong(0), cursor.getString(1),
         cursor.getString(2), cursor.getString(3), cursor.getLong(4), cursor.getLong(5),

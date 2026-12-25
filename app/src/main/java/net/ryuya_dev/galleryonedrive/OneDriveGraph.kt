@@ -2,6 +2,7 @@ package net.ryuya_dev.galleryonedrive
 
 import android.net.Uri
 import org.json.JSONObject
+import java.io.EOFException
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -31,21 +32,7 @@ internal class OneDriveGraph(
         return DriveQuota(quota.getLong("used"), quota.getLong("total"))
     }
 
-    fun galleryFolder(): GalleryFolder? {
-        for (name in listOf("Galaxy Gallery", "Samsung Gallery")) {
-            for (path in listOf("画像/$name", "Pictures/$name", name)) {
-                try {
-                    val record = folderRecord(path)
-                    val facet = checkNotNull(record.optJSONObject("folder"))
-                    return GalleryFolder(record.getString("id"), record.optString("name", name),
-                        facet.optInt("childCount", -1).takeIf { it >= 0 })
-                } catch (error: GraphError) {
-                    if (error.status != 404) throw error
-                }
-            }
-        }
-        return null
-    }
+    fun galleryFolder(): GalleryFolder? = findGalleryFolder(::folderRecord)
 
     fun galleryChildren(parent: String, link: String?): GalleryPage {
         val response = json(link ?: "${item(parent)}/children?\$select=id,name,folder,file,size,lastModifiedDateTime,photo,eTag&\$top=200")
@@ -67,13 +54,14 @@ internal class OneDriveGraph(
         return GalleryPage(items, response.optString("@odata.nextLink").takeIf(String::isNotBlank), values.length())
     }
 
-    fun folder(path: String): String = folderRecord(path).getString("id")
+    fun folder(path: String): String = folderRecord(path)?.id ?: throw IOException("OneDrive folder required")
 
-    private fun folderRecord(path: String): JSONObject {
+    private fun folderRecord(path: String): GalleryFolder? {
         val encoded = path.split('/').joinToString("/") { Uri.encode(it) }
         val item = json("$BASE/me/drive/root:/$encoded?\$select=id,name,folder")
-        if (item.optJSONObject("folder") == null) throw IOException("OneDrive folder required")
-        return item
+        val facet = item.optJSONObject("folder") ?: return null
+        return GalleryFolder(item.getString("id"), item.optString("name", path.substringAfterLast('/')),
+            facet.optInt("childCount", -1).takeIf { it >= 0 })
     }
 
     fun children(parent: String): List<CloudMedia> {
@@ -134,7 +122,7 @@ internal class OneDriveGraph(
         } finally { connection.disconnect() }
     }
 
-    /** Requests exactly one byte range. A server that ignores Range is rejected for large files. */
+    /** 指定範囲を最後まで取得する。全体を要求した場合に限り範囲指定の無視を許容する。 */
     fun readRange(stream: CloudStream, offset: Long, output: ByteArray, requested: Int): Int {
         require(offset >= 0 && requested in 0..output.size)
         if (requested == 0 || offset >= stream.size) return 0
@@ -160,7 +148,7 @@ internal class OneDriveGraph(
                 var read = 0
                 while (read < count) {
                     val n = input.read(output, read, count - read)
-                    if (n < 0) break
+                    if (n <= 0) throw EOFException("Incomplete OneDrive range")
                     read += n
                 }
                 read
@@ -268,8 +256,22 @@ internal class OneDriveGraph(
 
     companion object {
         private const val BASE = "https://graph.microsoft.com/v1.0"
-        private const val CHUNK = 10 * 1024 * 1024 // 32 OneDrive fragments of 320 KiB.
+        private const val CHUNK = 10 * 1024 * 1024 // OneDrive の 320 KiB 単位で 32 個分。
     }
+}
+
+/** 同名の通常ファイルと未検出の候補だけを飛ばし、通信や権限のエラーは呼び出し元に返す。 */
+internal fun findGalleryFolder(lookup: (String) -> GalleryFolder?): GalleryFolder? {
+    for (name in listOf("Galaxy Gallery", "Samsung Gallery")) {
+        for (path in listOf("画像/$name", "Pictures/$name", name)) {
+            try {
+                return lookup(path) ?: continue
+            } catch (error: GraphError) {
+                if (error.status != 404) throw error
+            }
+        }
+    }
+    return null
 }
 
 internal fun mediaMime(supplied: String, name: String): String? {

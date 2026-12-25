@@ -2,6 +2,7 @@ package net.ryuya_dev.galleryonedrive
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -25,15 +26,38 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal class SignInRequired : IOException()
 
-internal class MicrosoftAccount(private val context: Context) {
+private const val CLEANUP_PENDING = "catalog_cleanup_pending"
+
+internal fun disconnectSession(store: SharedPreferences): Boolean =
+    store.commitOrRestore("session", "pending", CLEANUP_PENDING) {
+        remove("session")
+        remove("pending")
+        putBoolean(CLEANUP_PENDING, true)
+    }
+
+/** 削除の途中で終了しても再実行できるよう、すべての後処理が成功してから印を消す。 */
+internal fun resumeCatalogCleanup(store: SharedPreferences, clear: () -> Boolean): Boolean {
+    if (!store.getBoolean(CLEANUP_PENDING, false)) return true
+    if (store.contains("session")) return false
+    return try {
+        clear() && store.commitOrRestore(CLEANUP_PENDING) { remove(CLEANUP_PENDING) }
+    } catch (_: Exception) {
+        false
+    }
+}
+
+internal class MicrosoftAccount(context: Context) {
+    private val context = context.applicationContext
     val prefs = context.getSharedPreferences("microsoft-account", Context.MODE_PRIVATE)
 
     val clientId: String get() = prefs.getString("client", "").orEmpty()
     val connected: Boolean get() = prefs.contains("session")
+    val cleanupPending: Boolean get() = prefs.getBoolean(CLEANUP_PENDING, false)
+    val generation: Long get() = tokens.generation
 
     fun authorization(service: AuthorizationService, clientId: String): Intent {
         val client = UUID.fromString(clientId.trim()).toString()
-        require(!connected && client == clientId.trim().lowercase())
+        require(!connected && !cleanupPending && client == clientId.trim().lowercase())
         val request = AuthorizationRequest.Builder(CONFIG, client, ResponseTypeValues.CODE, REDIRECT)
             .setScope("https://graph.microsoft.com/Files.Read offline_access")
             .setPrompt("select_account")
@@ -52,55 +76,63 @@ internal class MicrosoftAccount(private val context: Context) {
         val state = AuthState(response, AuthorizationException.fromIntent(data))
         service.performTokenRequest(response.createTokenExchangeRequest()) { token, error ->
             state.update(token, error)
-            val saved = if (state.isAuthorized && state.refreshToken != null) synchronized(lock) {
-                response.request.state == prefs.getString("pending", null) && runCatching { save(state) }.isSuccess
+            val saved = if (state.isAuthorized && state.refreshToken != null) tokens.changeSession {
+                !cleanupPending && response.request.state == prefs.getString("pending", null) &&
+                    runCatching { save(state) }.getOrDefault(false)
             } else false
             completed(saved)
         }
     }
 
-    fun accessToken(): String {
-        val encrypted = prefs.getString("session", null) ?: throw SignInRequired()
-        val state = AuthState.jsonDeserialize(decrypt(encrypted))
+    fun accessToken(expectedGeneration: Long = generation): String =
+        tokens.token(expectedGeneration) {
+            val encrypted = synchronized(tokens) {
+                if (generation != expectedGeneration) throw SignInRequired()
+                prefs.getString("session", null) ?: throw SignInRequired()
+            }
+            refreshToken(encrypted)
+        }
+
+    private fun refreshToken(encrypted: String): RefreshedToken {
+        val original = decrypt(encrypted)
+        val state = AuthState.jsonDeserialize(original)
         val signal = CountDownLatch(1)
         var result: String? = null
-        var failure: Exception? = null
+        var failure: IOException? = null
         val service = AuthorizationService(context)
         try {
             state.performActionWithFreshTokens(service) { access, _, error ->
-                try {
-                    if (error != null || access == null) {
-                        failure = if (error?.error in setOf("invalid_grant", "interaction_required", "login_required"))
-                            SignInRequired() else IOException("Microsoft authentication unavailable", error)
-                    } else synchronized(lock) {
-                        if (prefs.getString("session", null) != encrypted) throw SignInRequired()
-                        // It is possible to restart without a token refresh.
-                        if (state.jsonSerializeString() != decrypt(encrypted)) save(state)
-                        result = access
+                if (error != null || access == null) {
+                    failure = when (error?.error) {
+                        "invalid_grant", "interaction_required", "login_required" -> SignInRequired()
+                        else -> IOException("Microsoft authentication unavailable", error)
                     }
-                } catch (ex: Exception) {
-                    failure = ex
-                } finally {
-                    signal.countDown()
-                }
+                } else result = access
+                signal.countDown()
             }
             if (!signal.await(35, TimeUnit.SECONDS)) throw IOException("Microsoft authentication timed out")
             failure?.let { throw it }
-            return result ?: throw SignInRequired()
+            // タイムアウト後に届いた応答からは保存処理を実行しない。
+            return RefreshedToken(result ?: throw SignInRequired()) {
+                state.jsonSerializeString() == original || save(state)
+            }
         } finally {
             service.dispose()
         }
     }
 
-    fun disconnect() = synchronized(lock) {
-        check(prefs.edit().remove("session").remove("pending").commit())
+    fun disconnect(expectedGeneration: Long = generation): Boolean = tokens.changeSession {
+        expectedGeneration == generation && connected && disconnectSession(prefs)
     }
 
-    private fun save(state: AuthState) {
+    private fun save(state: AuthState): Boolean {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key(true))
         val session = cipher.iv + cipher.doFinal(state.jsonSerializeString().toByteArray(Charsets.UTF_8))
-        check(prefs.edit().putString("session", Base64.encodeToString(session, Base64.NO_WRAP)).remove("pending").commit())
+        return prefs.commitOrRestore("session", "pending") {
+            putString("session", Base64.encodeToString(session, Base64.NO_WRAP))
+            remove("pending")
+        }
     }
 
     private fun decrypt(encoded: String): String {
@@ -127,7 +159,7 @@ internal class MicrosoftAccount(private val context: Context) {
     companion object {
         private const val KEY_ALIAS = "onedrive-oauth"
         private const val IV_LENGTH = 12
-        private val lock = Any()
+        private val tokens = TokenRefreshCoordinator()
         val REDIRECT: Uri = Uri.parse("dev.ryuya.galleryonedrive://oauth2redirect")
         private val CONFIG = AuthorizationServiceConfiguration(
             Uri.parse("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"),

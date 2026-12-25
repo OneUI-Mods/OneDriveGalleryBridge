@@ -2,11 +2,13 @@ package net.ryuya_dev.galleryonedrive
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import java.io.IOException
-import java.time.Instant
 import java.security.MessageDigest
+import java.time.Instant
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -21,12 +23,41 @@ internal data class CatalogProgress(val mediaCount: Int, val albumCount: Int, va
     val ready: Boolean, val folderMissing: Boolean, val foldersDone: Int, val foldersFound: Int,
     val foldersSkipped: Int, val itemsRead: Long, val itemsKnown: Long, val mediaFound: Long)
 
+internal const val CATALOG_PAGE_SIZE = 1000
+private const val AUTO_SYNC_INTERVAL_MS = 15 * 60 * 1000L
+
+internal fun needsAutoSync(lastSync: Long?, scanning: Boolean, now: Long): Boolean =
+    scanning || lastSync == null || now < lastSync || now - lastSync >= AUTO_SYNC_INTERVAL_MS
+
+/** 取得に失敗した走査と同じ世代だけを無効にし、再試行の判断はワーカーへ返す。 */
+internal inline fun <T> loadScanBatch(
+    generation: String,
+    currentGeneration: () -> String?,
+    invalidate: () -> Unit,
+    load: () -> T,
+): T = try {
+    load()
+} catch (error: GraphError) {
+    if ((error.status == 404 || error.status == 410) && generation == currentGeneration()) invalidate()
+    throw error
+}
+
+/** 一覧と ID 取得で同じ範囲・並び順を使い、同時刻の項目もページ間で重複させない。 */
+internal const val MEDIA_ORDER = "ORDER BY e.taken_ms DESC,e.remote_id DESC"
+
+internal fun fileIdQuery(visibleJoin: String, albumFilter: String, paged: Boolean): String =
+    "SELECT e.stable_id AS file_id $visibleJoin $albumFilter $MEDIA_ORDER" +
+        if (paged) " LIMIT ? OFFSET ?" else ""
+
 internal const val FIRST_CLOUD_ALBUM_ID = 1_987_340_902
 internal const val LAST_CLOUD_ALBUM_ID = 1_999_999_999
 
 /** メタデータだけを保存し、原本やサムネイルはデータベースに書き込まない。 */
 internal class CloudCatalog(private val context: Context, name: String = "cloud-catalog.db") :
     SQLiteOpenHelper(context, name, null, 4) {
+    private val preferences = BridgePreferences(context)
+    private val account = MicrosoftAccount(context)
+
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -80,16 +111,25 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
         db.execSQL("CREATE INDEX entries_stable_id ON entries(stable_id)")
     }
 
-    fun refresh(graph: OneDriveGraph, shouldStop: () -> Boolean = { false }) = synchronized(LOCK) {
+    fun needsAutoSync(): Boolean = needsAutoSync(
+        state("last_sync_ms")?.toLongOrNull(), scanning(), System.currentTimeMillis(),
+    )
+
+    fun refresh(graph: OneDriveGraph, automatic: Boolean = false, shouldStop: () -> Boolean = { false }) = synchronized(LOCK) {
         if (shouldStop()) throw IOException("Catalog refresh stopped")
+        if (automatic && !needsAutoSync()) return@synchronized
         val db = writableDatabase
-        if (!scanning()) {
+        val checkpoint = state("scan_cursor")
+        // 同じフォルダーを再走査しても前回と異なる世代になる。旧版の保存値でも再開できる。
+        val generation = checkpoint ?: UUID.randomUUID().toString()
+        if (checkpoint == null) {
             val folder = graph.galleryFolder()
             if (shouldStop()) throw IOException("Catalog refresh stopped")
             if (folder == null) {
                 clear()
                 if (shouldStop()) throw IOException("Catalog refresh stopped")
                 putState("scope_state", "missing")
+                putState("last_sync_ms", System.currentTimeMillis().toString())
                 context.contentResolver.notifyChange(CloudCatalogProvider.ITEMS, null)
                 return@synchronized
             }
@@ -106,7 +146,7 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
                 putState("root_name", folder.name)
                 val hasPublishedItems = db.rawQuery("SELECT 1 FROM entries LIMIT 1", null).use { it.moveToFirst() }
                 putState("scan_partial", if (!hasPublishedItems) "1" else "0")
-                putState("scan_cursor", folder.id)
+                putState("scan_cursor", generation)
                 queueFolder(db, folder.id, folder.childCount)
                 if (shouldStop()) throw IOException("Catalog refresh stopped")
                 db.setTransactionSuccessful()
@@ -119,17 +159,23 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
             if (shouldStop()) throw IOException("Catalog refresh stopped")
             val queue = nextFolders(db)
             check(queue.isNotEmpty()) { "Folder scan checkpoint is empty" }
-            val pages = runBlocking {
-                queue.map { (parent, link) ->
-                    async(Dispatchers.IO) {
-                        try {
-                            FolderPage(parent, graph.galleryChildren(parent, link), false)
-                        } catch (error: GraphError) {
-                            if (parent == root.id || (error.status != 403 && error.status != 404)) throw error
-                            FolderPage(parent, GalleryPage(emptyList(), null), true)
+            val pages = loadScanBatch(generation,
+                currentGeneration = { if (shouldStop()) null else state("scan_cursor") },
+                invalidate = { resetCheckpoint(db) },
+            ) {
+                runBlocking {
+                    queue.map { (parent, link) ->
+                        async(Dispatchers.IO) {
+                            try {
+                                FolderPage(parent, graph.galleryChildren(parent, link), false)
+                            } catch (error: GraphError) {
+                                // 子フォルダー自体が見つからない場合と、継続ページの失効を区別する。
+                                if (parent == root.id || (error.status != 403 && !(error.status == 404 && link == null))) throw error
+                                FolderPage(parent, GalleryPage(emptyList(), null), true)
+                            }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
             }
             if (shouldStop()) throw IOException("Catalog refresh stopped")
             var complete: Boolean
@@ -142,6 +188,7 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
                 if (publish) applyPending(db, complete && !partial, root, prune = complete)
                 if (complete) {
                     putState("scope_state", "ready")
+                    putState("last_sync_ms", System.currentTimeMillis().toString())
                     db.delete("state", "key IN ('scan_cursor','scan_partial')", null)
                 }
                 if (shouldStop()) throw IOException("Catalog refresh stopped")
@@ -267,10 +314,19 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
         }
     }
 
-    fun items(limit: Int = 1000, offset: Int = 0, albumId: Int? = null): List<CatalogItem> =
+    fun items(limit: Int = CATALOG_PAGE_SIZE, offset: Int = 0, albumId: Int? = null): List<CatalogItem> =
         readableDatabase.rawQuery("SELECT $ITEM_COLUMNS $visibleJoin ${albumFilter(albumId)} $MEDIA_ORDER LIMIT ? OFFSET ?",
-            albumArgs(albumId) + arrayOf(limit.coerceIn(1, 1000).toString(), offset.coerceAtLeast(0).toString()))
+            pageArgs(albumId, limit, offset))
             .use { rows -> buildList { while (rows.moveToNext()) add(readItem(rows)) } }
+
+    private fun pageArgs(albumId: Int?, limit: Int, offset: Int) =
+        albumArgs(albumId) + arrayOf(limit.coerceIn(1, CATALOG_PAGE_SIZE).toString(), offset.coerceAtLeast(0).toString())
+
+    /** 所有権は呼び出し元へ移し、プロバイダーで ID ごとの中間オブジェクトを作らない。 */
+    fun fileIds(albumId: Int?, limit: Int? = null, offset: Int = 0): Cursor = readableDatabase.rawQuery(
+        fileIdQuery(visibleJoin, albumFilter(albumId), limit != null),
+        if (limit == null) albumArgs(albumId) else pageArgs(albumId, limit, offset),
+    )
 
     fun datedIds(albumId: Int? = null): List<DatedId> = readableDatabase.rawQuery(
         "SELECT e.stable_id,e.taken_ms $visibleJoin ${albumFilter(albumId)} $MEDIA_ORDER", albumArgs(albumId)
@@ -315,7 +371,9 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
     private val visibleJoin: String get() = MEDIA_JOIN + excludedFilter()
 
     private fun excludedFilter(): String {
-        val ids = BridgePreferences(context).excludedAlbums.filter { it in FIRST_CLOUD_ALBUM_ID..LAST_CLOUD_ALBUM_ID }
+        // 解除直後や起動時に削除待ちのメタデータをギャラリーへ公開しない。
+        if (account.cleanupPending) return " AND 0"
+        val ids = preferences.excludedAlbums.filter { it in FIRST_CLOUD_ALBUM_ID..LAST_CLOUD_ALBUM_ID }
         return if (ids.isEmpty()) "" else " AND f.id NOT IN (${ids.joinToString(",") { (it - FIRST_CLOUD_ALBUM_ID + 1).toString() }})"
     }
 
@@ -346,10 +404,14 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
             rows.getLong(9), rows.getLong(10))
     }
 
-    fun resetCheckpoint() {
-        synchronized(LOCK) {
-            writableDatabase.delete("state", "key IN ('scan_cursor','scan_partial')", null)
-        }
+    private fun resetCheckpoint(db: SQLiteDatabase) {
+        db.beginTransaction()
+        try {
+            db.delete("state", "key IN ('scan_cursor','scan_partial','last_sync_ms')", null)
+            db.delete("scan_folders", null, null)
+            db.delete("pending", null, null)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     fun clear() = synchronized(LOCK) {
@@ -381,8 +443,13 @@ internal class CloudCatalog(private val context: Context, name: String = "cloud-
     companion object {
         private const val ITEM_COLUMNS = "e.stable_id,e.remote_id,e.name,e.mime,e.size,e.taken_ms,e.revision,f.id,f.name"
         private const val MEDIA_JOIN = "FROM entries e JOIN folders f ON f.remote_id=e.parent_id AND f.active=1"
-        private const val MEDIA_ORDER = "ORDER BY e.taken_ms DESC,e.remote_id DESC"
         private val LOCK = Any()
+        @Volatile private var instance: CloudCatalog? = null
+
+        fun shared(context: Context): CloudCatalog = instance ?: synchronized(this) {
+            instance ?: CloudCatalog(context.applicationContext).also { instance = it }
+        }
+
         private fun stableId(remoteId: String): Long {
             val hash = MessageDigest.getInstance("SHA-256").digest(remoteId.toByteArray(Charsets.UTF_8))
             var value = 0L

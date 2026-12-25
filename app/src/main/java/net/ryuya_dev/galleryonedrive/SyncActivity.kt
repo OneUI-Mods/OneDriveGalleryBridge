@@ -16,6 +16,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.materialswitch.MaterialSwitch
 import net.openid.appauth.AuthorizationService
@@ -201,15 +205,25 @@ class SyncActivity : AppCompatActivity() {
 
     private fun disconnect() {
         val previous = settings.local
-        settings.clear()
-        account.disconnect()
-        SyncSettings.cancel(this)
-        previous?.let(::release)
-        selectedTree = null
-        grants = 0
-        remote.text.clear()
-        automatic.isChecked = false
-        refresh()
+        val saved = (application as BridgeApplication).disconnectAccount(account.generation)
+        lifecycleScope.launch {
+            if (!saved.await()) {
+                message(R.string.bridge_disconnect_failed)
+                return@launch
+            }
+            val cleared = withContext(Dispatchers.IO) { runCatching { settings.clear() }.isSuccess }
+            if (!cleared) {
+                message(R.string.sync_failed)
+                return@launch
+            }
+            SyncSettings.cancel(this@SyncActivity)
+            previous?.let(::release)
+            selectedTree = null
+            grants = 0
+            remote.text.clear()
+            automatic.isChecked = false
+            refresh()
+        }
     }
 
     private fun release(uri: Uri) {

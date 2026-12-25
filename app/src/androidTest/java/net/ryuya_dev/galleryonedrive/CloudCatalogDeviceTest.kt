@@ -110,6 +110,44 @@ class CloudCatalogDeviceTest {
         }
     }
 
+    @Test fun skipsFileCandidateAndRecoversFromExpiredContinuationWithoutDroppingPublishedRows() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = "catalog-continuation-test.db"
+        app.deleteDatabase(database)
+        val graph = OneDriveGraph("fixture") { url ->
+            when {
+                url.path.startsWith("/v1.0/me/drive/root:/Pictures/") ->
+                    fixtureResponse(url, """{"id":"gallery","name":"Galaxy Gallery","folder":{}}""")
+                url.path.startsWith("/v1.0/me/drive/root:/") ->
+                    fixtureResponse(url, """{"id":"regular","name":"Galaxy Gallery","file":{}}""")
+                url.path.endsWith("/gallery/children") ->
+                    fixtureResponse(url, """{"value":[],"@odata.nextLink":"https://graph.microsoft.com/v1.0/expired"}""")
+                url.path.endsWith("/expired") -> fixtureResponse(url, "", 410)
+                else -> error(url.path)
+            }
+        }
+        try {
+            CloudCatalog(app, database).use { catalog ->
+                catalog.refresh(singlePhotoGraph())
+                val original = catalog.items().single()
+                assertEquals(410, assertThrows(GraphError::class.java) { catalog.refresh(graph) }.status)
+                assertFalse(catalog.scanning())
+                assertTrue(catalog.needsAutoSync())
+                assertEquals(original, catalog.items().single())
+                catalog.refresh(singlePhotoGraph(), automatic = true)
+                assertFalse(catalog.needsAutoSync())
+                catalog.fileIds(original.albumId, limit = 1).use { cursor ->
+                    assertEquals(listOf("file_id"), cursor.columnNames.toList())
+                    assertTrue(cursor.moveToFirst())
+                    assertEquals(original.fileId, cursor.getLong(0))
+                }
+                catalog.fileIds(original.albumId, limit = 1, offset = 1).use { assertEquals(0, it.count) }
+            }
+        } finally {
+            app.deleteDatabase(database)
+        }
+    }
+
     @Test fun stopBeforeBatchCommitRollsBackStagedMetadata() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val database = "catalog-stop-before-commit-test.db"

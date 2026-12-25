@@ -456,21 +456,20 @@ internal object GalleryGuardStore {
 
     /** 設定アプリから手動リセットを実行し、`resetEpoch` を更新して `commit()` で永続化する。 */
     @Synchronized
-    fun requestManualReset(context: Context, nowMs: Long = System.currentTimeMillis()): Long =
+    fun requestManualReset(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean =
         requestManualReset(prefs(context), nowMs)
 
     internal fun requestManualReset(
         store: SharedPreferences,
         nowMs: Long = System.currentTimeMillis(),
-    ): Long {
+    ): Boolean {
         val nextEpoch = store.getLong(KEY_RESET_EPOCH, 0L) + 1L
-        store.edit()
-            .putLong(KEY_RESET_EPOCH, nextEpoch)
-            .putBoolean(KEY_BLOCKED, false)
-            .putInt(KEY_CRASH_COUNT, 0)
-            .putLong(KEY_UPDATED_AT, nowMs)
-            .commit()
-        return nextEpoch
+        return store.commitOrRestore(KEY_RESET_EPOCH, KEY_BLOCKED, KEY_CRASH_COUNT, KEY_UPDATED_AT) {
+            putLong(KEY_RESET_EPOCH, nextEpoch)
+            putBoolean(KEY_BLOCKED, false)
+            putInt(KEY_CRASH_COUNT, 0)
+            putLong(KEY_UPDATED_AT, nowMs)
+        }
     }
 
     /** UI 表示用に現在の保護状態を取得する。バージョン・Fingerprint 更新時は自動で通常扱いとする。 */

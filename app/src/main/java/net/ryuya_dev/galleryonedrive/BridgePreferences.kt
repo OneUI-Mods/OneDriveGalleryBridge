@@ -21,6 +21,8 @@ internal class BridgePreferences(context: Context) {
         get() = store.getString("oauth_client", "").orEmpty()
         set(value) { store.edit().putString("oauth_client", value).apply() }
 
+    fun clearExcludedAlbums(): Boolean = store.edit().remove("excluded_albums").commit()
+
     var excludedAlbums: Set<Int>
         get() = store.getStringSet("excluded_albums", emptySet()).orEmpty()
             .mapNotNull(String::toIntOrNull).toSet()

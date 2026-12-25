@@ -17,12 +17,12 @@
 }
 
 # AndroidManifest 登録コンポーネント
--keep class net.ryuya_dev.galleryonedrive.BridgeApplication { *; }
--keep class net.ryuya_dev.galleryonedrive.CloudStreamProvider { *; }
--keep class net.ryuya_dev.galleryonedrive.CloudCatalogProvider { *; }
--keep class net.ryuya_dev.galleryonedrive.MainActivity { *; }
--keep class net.ryuya_dev.galleryonedrive.BridgeSettingsActivity { *; }
--keep class net.ryuya_dev.galleryonedrive.LicenseDocumentsActivity { *; }
+-keep class net.ryuya_dev.galleryonedrive.BridgeApplication { public <init>(); }
+-keep class net.ryuya_dev.galleryonedrive.CloudStreamProvider { public <init>(); }
+-keep class net.ryuya_dev.galleryonedrive.CloudCatalogProvider { public <init>(); }
+-keep class net.ryuya_dev.galleryonedrive.MainActivity { public <init>(); }
+-keep class net.ryuya_dev.galleryonedrive.BridgeSettingsActivity { public <init>(); }
+-keep class net.ryuya_dev.galleryonedrive.LicenseDocumentsActivity { public <init>(); }
 
 # WorkManager がリフレクションで生成する Worker クラスを保持
 -keep class net.ryuya_dev.galleryonedrive.CloudCatalogWorker {
@@ -30,11 +30,6 @@
 }
 -keep class net.ryuya_dev.galleryonedrive.AlbumSyncWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
-}
-
-# DexKit JNI (libdexkit.so) から直接参照される native メソッドを保持
--keep class org.luckypray.dexkit.** {
-    native <methods>;
 }
 
 # compileOnly / 外部ライブラリ依存に対する警告抑止

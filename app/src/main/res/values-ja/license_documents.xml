@@ -3,4 +3,6 @@
     <string name="license_project_title">アプリのライセンス</string>
     <string name="license_component_notice">第三者ライブラリの通知</string>
     <string name="license_cannot_read">ライセンスを開けませんでした。</string>
+    <string name="license_compile_only">コンパイル時のみ使用</string>
+    <string name="license_test_only">テスト時のみ使用</string>
 </resources>

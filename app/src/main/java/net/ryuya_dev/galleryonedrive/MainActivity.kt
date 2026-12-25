@@ -227,7 +227,7 @@ class MainActivity : AppCompatActivity() {
                 mediaCount.setText(R.string.bridge_no_count)
             }
         } else statusJob = lifecycleScope.launch {
-            val snapshot = withContext(Dispatchers.IO) { CloudCatalog(applicationContext).use { it.progress() } }
+            val snapshot = withContext(Dispatchers.IO) { CloudCatalog.shared(applicationContext).progress() }
             val format = NumberFormat.getIntegerInstance(resources.configuration.locales[0])
             albumCount.text = format.format(snapshot.albumCount)
             mediaCount.text = format.format(snapshot.mediaCount)

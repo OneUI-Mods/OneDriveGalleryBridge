@@ -11,11 +11,13 @@ import android.os.ParcelFileDescriptor
 import android.os.ProxyFileDescriptorCallback
 import android.os.storage.StorageManager
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.OsConstants
 import java.io.FileNotFoundException
 import java.io.IOException
 import android.content.ContentProvider.PipeDataWriter
 
-/** On-demand, seekable media access. No original bytes are persisted by this provider. */
+/** 必要な範囲だけを取得してシークに対応し、原本は端末に保存しない。 */
 class CloudStreamProvider : ContentProvider() {
     private val thread = HandlerThread("OneDrive range reads")
 
@@ -28,11 +30,13 @@ class CloudStreamProvider : ContentProvider() {
         val app = context ?: throw FileNotFoundException("Provider unavailable")
         requireGalleryCaller(app)
         if (mode != "r") throw FileNotFoundException("Read only")
+        val account = MicrosoftAccount(app)
+        val generation = account.generation
         if (uri.pathSegments.firstOrNull() == "thumb") {
             val id = indexedItem(app, uri, "thumb").remoteId
             return openPipeHelper(uri, "image/jpeg", null, id, PipeDataWriter<String> { output, _, _, _, remoteId ->
                 runCatching {
-                    val graph = OneDriveGraph(MicrosoftAccount(app).accessToken())
+                    val graph = OneDriveGraph(account.accessToken(generation))
                     ParcelFileDescriptor.AutoCloseOutputStream(output).use { stream ->
                         graph.readThumbnail(graph.thumbnailUrl(checkNotNull(remoteId)), stream)
                     }
@@ -40,8 +44,7 @@ class CloudStreamProvider : ContentProvider() {
             })
         }
         val id = indexedItem(app, uri).remoteId
-        val account = MicrosoftAccount(app)
-        var graph = try { OneDriveGraph(account.accessToken()) }
+        var graph = try { OneDriveGraph(account.accessToken(generation)) }
             catch (_: Exception) { throw FileNotFoundException("Sign in to OneDrive") }
         var media = try { graph.stream(id) }
             catch (error: Exception) { throw FileNotFoundException("OneDrive item unavailable").apply { initCause(error) } }
@@ -52,14 +55,23 @@ class CloudStreamProvider : ContentProvider() {
                 private val window = RangeWindow()
                 override fun onGetSize(): Long = media.size
 
-                override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
+                override fun onRead(offset: Long, size: Int, data: ByteArray): Int = try {
+                    if (account.generation != generation) throw SignInRequired()
+                    val read = readWithRetry(offset, size, data)
+                    if (account.generation != generation) throw SignInRequired()
+                    read
+                } catch (error: Exception) {
+                    throw ErrnoException("read", OsConstants.EIO, error)
+                }
+
+                private fun readWithRetry(offset: Long, size: Int, data: ByteArray): Int {
                     try {
                         return window.read(offset, data, size, media.size) { from, buffer, count ->
                             graph.readRange(media, from, buffer, count)
                         }
                     } catch (error: GraphError) {
                         if (error.status != 401 && error.status != 403) throw error
-                        val refreshedGraph = OneDriveGraph(account.accessToken())
+                        val refreshedGraph = OneDriveGraph(account.accessToken(generation))
                         val fresh = refreshedGraph.stream(id)
                         if (fresh.revision.isBlank() || fresh.size != media.size || fresh.id != media.id ||
                             fresh.revision != media.revision) {
@@ -122,7 +134,7 @@ class CloudStreamProvider : ContentProvider() {
     }
 
     private fun indexedItem(app: android.content.Context, uri: Uri, kind: String = "media"): CatalogItem =
-        CloudCatalog(app).use { it.findByRemoteId(itemId(uri, kind)) }
+        CloudCatalog.shared(app).findByRemoteId(itemId(uri, kind))
             ?: throw FileNotFoundException("Media is outside the Samsung Gallery catalog")
 
     companion object {

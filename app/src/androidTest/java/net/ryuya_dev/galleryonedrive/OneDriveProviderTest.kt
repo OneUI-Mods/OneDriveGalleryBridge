@@ -16,7 +16,7 @@ class OneDriveProviderTest {
         val authority = InstrumentationRegistry.getArguments().getString("onedriveAuthority")
         assumeNotNull(authority)
         val documents = OneDriveDocuments(registry.targetContext)
-        // Provider discovery uses package metadata and needs no OneDrive account or URI grant.
+        // プロバイダーの検出にはパッケージ情報だけを使い、OneDrive アカウントや URI 権限は不要。
         documents.requireOneDrive(Uri.parse("content://$authority/document/unused"))
         assertThrows(DifferentProvider::class.java) {
             documents.requireOneDrive(Uri.parse("content://media/external/images/media/1"))
