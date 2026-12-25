@@ -67,10 +67,10 @@ android {
 
 dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
-    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.0")
-    implementation("org.luckypray:dexkit:2.3.0")
+    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.1")
+    implementation("org.luckypray:dexkit:2.3.1")
     implementation("com.google.android.material:material:1.14.0")
-    implementation("androidx.work:work-runtime:2.11.2")
+    implementation("androidx.work:work-runtime:2.12.0")
     implementation("net.openid:appauth:0.11.1")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.7.0")
