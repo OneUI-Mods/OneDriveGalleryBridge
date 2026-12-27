@@ -88,8 +88,14 @@ internal class SyncSettings(context: Context) {
     }
 
     companion object {
-        private val periodicNetwork = Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build()
-        private val manualNetwork = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+        internal val periodicNetwork = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.UNMETERED)
+            .setRequiresBatteryNotLow(true)
+            .build()
+        internal val manualNetwork = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(false)
+            .build()
         private const val PERIODIC = "onedrive-album-periodic"
         private const val IMMEDIATE = "onedrive-album-now"
 

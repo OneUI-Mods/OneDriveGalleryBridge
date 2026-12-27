@@ -53,10 +53,19 @@ class CloudCatalogWorker(context: Context, params: WorkerParameters) : Worker(co
         }
     }
 
+    internal class CatalogConstraints(val periodic: Constraints, val now: Constraints)
+
     companion object {
         private const val MANUAL = "manual"
         internal const val NOW = "onedrive-cloud-catalog-now"
         internal const val PERIODIC = "onedrive-cloud-catalog-periodic"
+
+        internal fun buildConstraints(network: Constraints.Builder, refreshNow: Boolean): CatalogConstraints {
+            // 手動同期と同時に更新する定期ワークにも、電池残量の制約を残す。
+            val periodic = network.setRequiresBatteryNotLow(true).build()
+            val now = if (refreshNow) network.setRequiresBatteryNotLow(false).build() else periodic
+            return CatalogConstraints(periodic, now)
+        }
 
         fun start(context: Context, refreshNow: Boolean = false, fromStartup: Boolean = false) {
             if (!MicrosoftAccount(context).connected) return
@@ -66,15 +75,16 @@ class CloudCatalogWorker(context: Context, params: WorkerParameters) : Worker(co
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             if (prefs.wifiOnly) request.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             if (!prefs.roaming) request.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
-            val constraints = Constraints.Builder().setRequiredNetworkRequest(request.build(), NetworkType.CONNECTED).build()
+            val network = Constraints.Builder().setRequiredNetworkRequest(request.build(), NetworkType.CONNECTED)
+            val constraints = buildConstraints(network, refreshNow)
             if (prefs.automatic) work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.UPDATE,
                 PeriodicWorkRequestBuilder<CloudCatalogWorker>(6, TimeUnit.HOURS)
-                    .setInitialDelay(6, TimeUnit.HOURS).setConstraints(constraints).build())
+                    .setInitialDelay(6, TimeUnit.HOURS).setConstraints(constraints.periodic).build())
             else work.cancelUniqueWork(PERIODIC)
             if (!refreshNow && (!prefs.automatic || (fromStartup && !CloudCatalog.shared(context).needsAutoSync()))) return
             work.enqueueUniqueWork(NOW, if (refreshNow) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
                 OneTimeWorkRequestBuilder<CloudCatalogWorker>().setInputData(workDataOf(MANUAL to refreshNow))
-                    .setConstraints(constraints).build())
+                    .setConstraints(constraints.now).build())
         }
 
         fun reschedule(context: Context) {
