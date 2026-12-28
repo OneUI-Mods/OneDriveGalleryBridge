@@ -327,8 +327,13 @@ class GalleryHook : XposedModule() {
                     val row = builder.newInstance(activity)
                     setKey.invoke(row, key)
                     setPersistent.invoke(row, false)
-                    val japanese = activity.resources.configuration.locales[0].language == "ja"
-                    setTitle.invoke(row, if (japanese) "OneDriveと同期" else "Sync with OneDrive")
+                    val title = when (activity.resources.configuration.locales[0].language) {
+                        "ja" -> "OneDriveと同期"
+                        "ko" -> "OneDrive와 동기화"
+                        "zh" -> "与 OneDrive 同步"
+                        else -> "Sync with OneDrive"
+                    }
+                    setTitle.invoke(row, title)
                     setSummary.invoke(row, "Gallery Bridge")
                     val anchor = sequenceOf("cloud_sync", "google_cloud_sync", "samsung_cloud_sync")
                         .mapNotNull { find.invoke(screen, it) }.firstOrNull()
@@ -373,8 +378,12 @@ class GalleryHook : XposedModule() {
             activity.startIntentSenderForResult(ticket.intentSender, -1, null, 0, 0, 0, options.toBundle())
         }.onFailure {
             Log.w(TAG, "OneDrive settings did not open", it)
-            val message = if (activity.resources.configuration.locales[0].language == "ja")
-                "OneDriveの連携設定を開けませんでした" else "Could not open OneDrive settings"
+            val message = when (activity.resources.configuration.locales[0].language) {
+                "ja" -> "OneDriveの連携設定を開けませんでした"
+                "ko" -> "OneDrive 연동 설정을 열 수 없습니다"
+                "zh" -> "无法打开 OneDrive 同步设置"
+                else -> "Could not open OneDrive settings"
+            }
             android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_SHORT).show()
         }
     }

@@ -8,8 +8,8 @@ android {
         applicationId = "net.ryuya_dev.galleryonedrive"
         minSdk = 37
         targetSdk = 37
-        versionCode = 43
-        versionName = "0.3.17"
+        versionCode = 44
+        versionName = "0.3.18"
         manifestPlaceholders["appAuthRedirectScheme"] = "dev.ryuya.galleryonedrive"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -19,8 +19,8 @@ android {
     }
     buildFeatures { buildConfig = true }
     androidResources {
-        // 自アプリが提供するロケール（デフォルト英語・日本語）のみ保持
-        localeFilters += listOf("en", "ja")
+        // 自アプリが提供するロケール（英語・日本語・韓国語・中国語簡体字）のみ保持
+        localeFilters += listOf("en", "ja", "ko", "zh-rCN")
     }
     dependenciesInfo {
         includeInApk = false
