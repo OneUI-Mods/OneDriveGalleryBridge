@@ -1,0 +1,8 @@
+<resources>
+    <string name="license_documents_title">Lisensi sumber terbuka</string>
+    <string name="license_project_title">Lisensi aplikasi</string>
+    <string name="license_component_notice">Pemberitahuan pihak ketiga</string>
+    <string name="license_cannot_read">Lisensi ini tidak dapat dibuka.</string>
+    <string name="license_compile_only">Hanya saat kompilasi</string>
+    <string name="license_test_only">Hanya untuk pengujian</string>
+</resources>

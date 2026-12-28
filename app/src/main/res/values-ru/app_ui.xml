@@ -1,0 +1,11 @@
+<resources>
+    <string name="material_you_summary">Подбирать цвета приложения под обои (при отключении используется стандартная синяя тема)</string>
+    <string name="material_you_unavailable">Не поддерживается на этом устройстве; используется стандартная синяя тема</string>
+    <string name="catalog_summary">Приложение и лицензии открытого ПО (%1$d)</string>
+    <string name="catalog_app">Это приложение</string>
+    <string name="catalog_libraries">Библиотеки с открытым исходным кодом</string>
+    <string name="catalog_search">Поиск по названию, лицензии или ID</string>
+    <string name="catalog_empty">Подходящие лицензии не найдены</string>
+    <string name="catalog_copied">Скопировано</string>
+    <string name="catalog_no_project_license">В этот дистрибутив не включена отдельная лицензия для самого приложения.</string>
+</resources>

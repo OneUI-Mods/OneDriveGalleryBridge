@@ -1,0 +1,8 @@
+<resources>
+    <string name="license_documents_title">Açık kaynak lisansları</string>
+    <string name="license_project_title">Uygulama lisansı</string>
+    <string name="license_component_notice">Üçüncü taraf bildirimleri</string>
+    <string name="license_cannot_read">Bu lisans açılamadı.</string>
+    <string name="license_compile_only">Yalnızca derleme zamanı</string>
+    <string name="license_test_only">Yalnızca testler</string>
+</resources>
