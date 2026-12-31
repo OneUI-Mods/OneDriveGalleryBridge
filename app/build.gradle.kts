@@ -6,10 +6,10 @@ android {
     buildToolsVersion = "37.0.0"
     defaultConfig {
         applicationId = "net.ryuya_dev.galleryonedrive"
-        minSdk = 37
+        minSdk = 36
         targetSdk = 37
-        versionCode = 45
-        versionName = "0.3.19"
+        versionCode = 46
+        versionName = "0.3.20"
         manifestPlaceholders["appAuthRedirectScheme"] = "dev.ryuya.galleryonedrive"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {

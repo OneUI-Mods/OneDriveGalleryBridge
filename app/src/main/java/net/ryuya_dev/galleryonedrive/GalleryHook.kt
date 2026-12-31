@@ -259,17 +259,9 @@ class GalleryHook : XposedModule() {
         hookedMethods: MutableList<Method>,
     ) {
         val dex = GalleryDexResolvers.resolveQuery(app, batch)
-        val params = Class.forName(
-            dex?.queryParams ?: "com.samsung.android.gallery.database.dal.abstraction.query.QueryParams",
-            false,
-            loader,
-        )
-        val method = runCatching {
-            Class.forName(dex?.queryOwner ?: "com.samsung.android.gallery.database.dal.ProviderMap", false, loader)
-                .getDeclaredMethod("query", params)
-        }.getOrElse {
-            Class.forName("com.samsung.android.gallery.database.dal.DbCompat", false, loader)
-                .getDeclaredMethod("query", params)
+        val params = loader.loadDalClass(dex?.queryParams, DalClass.QUERY_PARAMS)
+        val method = loader.withDalClass(dex?.queryOwner, DalClass.PROVIDER_MAP, DalClass.DB_COMPAT) {
+            it.getDeclaredMethod("query", params)
         }
         val access = QueryAccess(params)
         val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
@@ -433,11 +425,12 @@ class GalleryHook : XposedModule() {
         val collection = Class.forName(dex?.collectionCursor ?: "com.samsung.android.gallery.support.utils.CollectionCursor", false, loader)
         val constructor = collection.getConstructor(String::class.java, java.util.Collection::class.java)
         val setExtras = collection.getMethod("setExtras", Bundle::class.java)
-        val params = Class.forName(dex?.queryParams ?: "com.samsung.android.gallery.database.dal.abstraction.query.QueryParams", false, loader)
+        val params = loader.loadDalClass(dex?.queryParams, DalClass.QUERY_PARAMS)
         val newQuery = params.getConstructor(String::class.java)
         val addAlbum = params.getMethod("addAlbumId", Int::class.javaPrimitiveType)
-        val dbQuery = Class.forName(dex?.dbCompat ?: "com.samsung.android.gallery.database.dal.DbCompat", false, loader)
-            .getMethod("query", params)
+        val dbQuery = loader.withDalClass(dex?.dbCompat, DalClass.DB_COMPAT) {
+            it.getMethod("query", params)
+        }
         val handle = hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
             runCatching {
                 val location = getLocation.invoke(chain.thisObject) as? String
@@ -499,7 +492,7 @@ class GalleryHook : XposedModule() {
         hookedMethods: MutableList<Method>,
     ) {
         val dex = GalleryDexResolvers.resolveSecMpFile(app, batch)
-        val owner = Class.forName(dex?.secMpCompat ?: "com.samsung.android.gallery.database.dal.mp.SecMpCompat", false, loader)
+        val owner = loader.loadDalClass(dex?.secMpCompat, DalClass.SEC_MP_COMPAT)
         val params = owner.getDeclaredField("mQueryParams").apply { isAccessible = true }
         val access = QueryAccess(params.type)
         val method = owner.getDeclaredMethod("query")
@@ -570,7 +563,7 @@ class GalleryHook : XposedModule() {
         hookedMethods: MutableList<Method>,
     ) {
         val dex = GalleryDexResolvers.resolveLocalAlbum(app, batch)
-        val owner = Class.forName(dex?.localAlbumsApi ?: "com.samsung.android.gallery.database.dal.local.LocalAlbumsApi", false, loader)
+        val owner = loader.loadDalClass(dex?.localAlbumsApi, DalClass.LOCAL_ALBUMS_API)
         val method = owner.getDeclaredMethod("getAlbumCursor", Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType)
@@ -644,6 +637,30 @@ class GalleryHook : XposedModule() {
             isolated = isolated,
         )
     }
+}
+
+/** 解決済み名、database.dal、module.dal の順で、同じクラスは一度だけ試す。 */
+internal fun dalClassCandidates(resolvedName: String?, vararg targets: DalClass): List<String> =
+    (listOfNotNull(resolvedName) + targets.flatMap { it.names }).distinct()
+
+internal fun ClassLoader.loadDalClass(resolvedName: String?, target: DalClass): Class<*> =
+    withDalClass(resolvedName, target) { it }
+
+/** クラスがない場合や、引数型に合うメソッドがない場合は次の候補を調べる。 */
+internal inline fun <T> ClassLoader.withDalClass(
+    resolvedName: String?,
+    vararg targets: DalClass,
+    lookup: (Class<*>) -> T,
+): T {
+    var failure: ReflectiveOperationException? = null
+    for (name in dalClassCandidates(resolvedName, *targets)) {
+        try {
+            return lookup(loadClass(name))
+        } catch (error: ReflectiveOperationException) {
+            failure = error
+        }
+    }
+    throw checkNotNull(failure)
 }
 
 internal data class CloudAlbumCover(val id: Int, val name: String, val count: Int,

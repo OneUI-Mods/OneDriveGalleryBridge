@@ -1,6 +1,30 @@
 package net.ryuya_dev.galleryonedrive
 
 import android.content.Context
+import org.luckypray.dexkit.query.FindClass
+
+private val DAL_PACKAGES = arrayOf(
+    "com.samsung.android.gallery.database.dal",
+    "com.samsung.android.gallery.module.dal",
+)
+private val DAL_MP_PACKAGES = arrayOf(
+    "com.samsung.android.gallery.database.dal.mp",
+    "com.samsung.android.gallery.module.dal.mp",
+)
+
+/** DexKit の完全名照合とフック登録時の読み込みで同じ候補を使う。 */
+internal enum class DalClass(private val relativeName: String) {
+    QUERY_PARAMS("abstraction.query.QueryParams"),
+    PROVIDER_MAP("ProviderMap"),
+    DB_COMPAT("DbCompat"),
+    LOCAL_ALBUMS_API("local.LocalAlbumsApi"),
+    SEC_MP_COMPAT("mp.SecMpCompat");
+
+    val names = DAL_PACKAGES.map { "$it.$relativeName" }
+
+    fun forQueryParams(params: String): String? =
+        DAL_PACKAGES.singleOrNull { params.startsWith("$it.") }?.let { "$it.$relativeName" }
+}
 
 /**
  * Samsung Gallery (com.sec.android.gallery3d) 向けの機能別 DexKit リゾルバー群。
@@ -48,6 +72,18 @@ internal object GalleryDexResolvers {
     )
     data class SettingsBindings(val settingFragment: String, val basePreference: String?)
 
+    /** 同じ query を持つ別クラスを除外するため、完全修飾名と引数型を併せて指定する。 */
+    internal fun dalQueryOwnerSearch(target: DalClass, params: String): FindClass =
+        FindClass.create().apply {
+            searchPackages(*DAL_PACKAGES)
+            matcher {
+                anyOf {
+                    for (candidate in target.names) add { className = candidate }
+                }
+                methods { add { name = "query"; paramTypes(params) } }
+            }
+        }
+
     /** 機能: gallery_query */
     fun resolveQuery(context: Context, batch: DexFeatureCache.Batch): QueryBindings? {
         val raw = DexFeatureCache.resolve(
@@ -56,7 +92,7 @@ internal object GalleryDexResolvers {
             feature = FEATURE_QUERY,
         ) { bridge ->
             val params = bridge.findClass {
-                searchPackages("com.samsung.android.gallery.database.dal")
+                searchPackages(*DAL_PACKAGES)
                 matcher {
                     fields { add { name = "maxFileId"; type = "long" } }
                     methods {
@@ -66,20 +102,9 @@ internal object GalleryDexResolvers {
                 }
             }.singleOrNull()?.name ?: return@resolve null
 
-            val providerMap = bridge.findClass {
-                searchPackages("com.samsung.android.gallery.database.dal")
-                matcher {
-                    className = "com.samsung.android.gallery.database.dal.ProviderMap"
-                    methods { add { name = "query"; paramTypes(params) } }
-                }
-            }.singleOrNull()?.name
-
-            val owner = providerMap ?: bridge.findClass {
-                searchPackages("com.samsung.android.gallery.database.dal")
-                matcher {
-                    methods { add { name = "query"; paramTypes(params); returnType = "android.database.Cursor" } }
-                }
-            }.singleOrNull()?.name ?: return@resolve null
+            val owner = bridge.findClass(dalQueryOwnerSearch(DalClass.PROVIDER_MAP, params)).singleOrNull()?.name
+                ?: bridge.findClass(dalQueryOwnerSearch(DalClass.DB_COMPAT, params)).singleOrNull()?.name
+                ?: return@resolve null
 
             mapOf("params" to params, "owner" to owner)
         } ?: return null
@@ -128,7 +153,7 @@ internal object GalleryDexResolvers {
             feature = FEATURE_LOCAL_ALBUM,
         ) { bridge ->
             val api = bridge.findClass {
-                searchPackages("com.samsung.android.gallery.database.dal")
+                searchPackages(*DAL_PACKAGES)
                 matcher {
                     methods {
                         add {
@@ -187,7 +212,7 @@ internal object GalleryDexResolvers {
             feature = FEATURE_SECMP_FILE,
         ) { bridge ->
             val compat = bridge.findClass {
-                searchPackages("com.samsung.android.gallery.database.dal.mp")
+                searchPackages(*DAL_MP_PACKAGES)
                 matcher {
                     fields { add { name = "mQueryParams" } }
                     methods { add { name = "query"; paramCount = 0; returnType = "android.database.Cursor" } }
@@ -228,20 +253,16 @@ internal object GalleryDexResolvers {
             }.singleOrNull()?.name ?: return@resolve null
 
             val params = bridge.findClass {
-                searchPackages("com.samsung.android.gallery.database.dal")
+                searchPackages(*DAL_PACKAGES)
                 matcher {
                     fields { add { name = "maxFileId"; type = "long" } }
                     methods { add { name = "addAlbumId"; paramTypes("int") } }
                 }
             }.singleOrNull()?.name ?: return@resolve null
 
-            val dbCompat = bridge.findClass {
-                searchPackages("com.samsung.android.gallery.database.dal")
-                matcher {
-                    className = "com.samsung.android.gallery.database.dal.DbCompat"
-                    methods { add { name = "query"; paramTypes(params) } }
-                }
-            }.singleOrNull()?.name ?: "com.samsung.android.gallery.database.dal.DbCompat"
+            val dbCompat = bridge.findClass(dalQueryOwnerSearch(DalClass.DB_COMPAT, params)).singleOrNull()?.name
+                ?: DalClass.DB_COMPAT.forQueryParams(params)
+                ?: return@resolve null
 
             mapOf(
                 "timeline" to preprocess.declaredClassName,
